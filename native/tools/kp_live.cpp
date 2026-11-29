@@ -1,6 +1,7 @@
 // kp_live: kepyur's radio (scan / watch / stream test) on the desktop with the adapter plugged in.
 //   kp_live --scan [--frames]               scan, then watch the strongest pilot
 //   kp_live --watch 5769 [--frames]         watch one frequency (MHz)
+//   ... --comb                             NTSC chroma comb (fewer rainbows on fine detail and OSD text)
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
 #include <atomic>
@@ -60,17 +61,18 @@ int main(int argc, char **argv) {
   double mhz = 5769, secs = 60;
   int rate = 1;
   int watch_rate = 1;  // 40 MS/s (--watch-rate 2: 20 MS/s)
-  bool frames = false, usb3 = true;
+  bool frames = false, usb3 = true, comb = false;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
     if (k == "--scan") mode = "scan";
     else if (k == "--watch" && i + 1 < argc) { mode = "watch"; mhz = std::atof(argv[++i]); }
     else if (k == "--test" && i + 2 < argc) { mode = "test"; rate = std::atoi(argv[++i]); secs = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
+    else if (k == "--comb") comb = true;  // NTSC chroma comb: fewer rainbows on fine detail and OSD text
     else if (k == "--no-usb3") usb3 = false;
     else if (k == "--watch-rate" && i + 1 < argc) watch_rate = std::atoi(argv[++i]);
     else if (k == "-v") set_log_debug(true);
-    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS] [--frames] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS] [--frames] [--comb] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
@@ -94,6 +96,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   radio.set_watch_rate(watch_rate);
+  radio.set_comb(comb);
   if (mode == "scan") radio.scan();
   else if (mode == "watch") radio.watch(mhz * 1e6);
   else radio.stream_test(rate, secs);
