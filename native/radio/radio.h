@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -20,6 +21,7 @@
 
 namespace wsdr {
 class Receiver;
+struct BankMeta;
 }
 
 namespace kp {
@@ -96,9 +98,14 @@ private:
   void handle_test(Bank &b);
   void scan_step_done();
   void unpack(const Bank &b, std::vector<cf> &out);
+  bool recover();  // the stream ended (weak signal, adapter gone): start it again
 
   FrameSink _frames;
   std::unique_ptr<wsdr::Receiver> _rx;
+  // what the receiver hands its banks to: kept, because a restart after a fault needs it again
+  std::function<void(const uint8_t *, size_t, const wsdr::BankMeta &)> _sink;
+  int64_t _recover_t_ms = 0;  // the last try (so a dead stream is not hammered)
+  uint64_t _reconnects = 0;   // stream restarts the DSP thread made (recover)
   mutable std::mutex _m;  // mode, pilots, status fields below
   Mode _mode = Mode::Idle;
   uint64_t _mode_epoch = 0;  // bumped on every mode change; the DSP thread restarts its state

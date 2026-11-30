@@ -1,7 +1,7 @@
 """kepyur launcher: pick a channel (or scan), toggle options, watch live status. Video opens in an ffplay window.
 Run: pythonw kepyur_gui.pyw  (needs build/windows/kp_live.exe and ffplay on PATH)
 The Desktop / Start Menu shortcut comes from scripts/make-shortcut.ps1; the icon from scripts/make-icon.py."""
-import json, os, queue, subprocess, threading, tkinter as tk
+import json, os, queue, subprocess, threading, time, tkinter as tk
 from tkinter import ttk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +55,10 @@ BG, PANEL, FG, DIM, ACC, OK, BAD = "#16181d", "#20232a", "#e6e6e6", "#8a8f98", "
 class App:
     def __init__(self, root):
         self.root, self.kp, self.ff, self.q = root, None, None, queue.Queue()
+        self.kp_ready = False      # the radio said open:true (the adapter is up)
+        self.driver_cache = None   # the PowerShell probe's answer, asked only by Fix driver (it can take seconds)
+        self.last_error = None     # the last error line kp_live printed, for the message when it stops
+        self.active = False        # a watch or scan is on (a late "Adapter ready" must not overwrite its message)
         root.title("kepyur")
         root.configure(bg=BG)
         root.resizable(False, False)
@@ -146,6 +150,9 @@ class App:
         self.msg.grid(row=7, column=0, columnspan=2, sticky="w", pady=(8, 0))
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self.poll()
+        # open the adapter now, in the background: by the time a channel is picked, Watch is only a tune
+        # (the arguments are read here, on the main thread: Tk variables are not thread-safe)
+        threading.Thread(target=self.boot, args=(self.radio_args(),), daemon=True).start()
 
     def sync_gain(self):
         """The fixed gain is editable only when Auto is off."""
@@ -163,13 +170,17 @@ class App:
                        style="Sel.TButton" if m == self.mhz.get() else "Ch.TButton",
                        command=lambda m=m: (self.mhz.set(m), self.draw_channels())).grid(row=0, column=i, padx=1)
 
-    def driver(self):
-        """'WinUSB', another service name (Wi-Fi driver), or None when no adapter is plugged in."""
+    def driver(self, refresh=False):
+        """'WinUSB', another service name (Wi-Fi driver), or None when no adapter is plugged in. Cached: the probe
+        is a PowerShell start (~1 s), so it is asked once at launch and again on Fix driver, not on every Watch."""
+        if self.driver_cache is not None and not refresh:
+            return self.driver_cache
         ps = ("$d = Get-PnpDevice -PresentOnly | ? { $_.InstanceId -match '^USB\\\\VID_2357&PID_(0115|012D|0138)\\\\' } "
               "| select -First 1; if ($d) { (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_Service).Data }")
         r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
                            creationflags=subprocess.CREATE_NO_WINDOW)
-        return r.stdout.strip() or None
+        self.driver_cache = r.stdout.strip() or None
+        return self.driver_cache
 
     def fix_driver(self):
         self.msg.config(text="Switching the adapter to WinUSB… approve the Windows prompt.", fg=ACC)
@@ -177,7 +188,7 @@ class App:
 
         def run():
             ok = run_as_admin("powershell.exe", f'-NoProfile -ExecutionPolicy Bypass -File "{script}"')
-            d = self.driver()
+            d = self.driver(refresh=True)
             if not ok and d != "WinUSB":
                 return self.root.after(0, lambda: self.msg.config(text="The admin prompt was cancelled.", fg=BAD))
             self.root.after(0, lambda: self.msg.config(
@@ -188,13 +199,13 @@ class App:
 
     def start_slam(self):
         """Watch the selected channel through DPVO with a live Rerun 3D view (its own console shows progress)."""
-        self.stop()  # one program at a time can own the adapter
+        self.stop()
+        self.quit_radio()  # SLAM opens the adapter itself: one program at a time may own it
         if not os.path.exists(SLAM_PY):
             return self.msg.config(text=f"SLAM environment not found: {SLAM_PY}", fg=BAD)
-        d = self.driver()
-        if d != "WinUSB":
-            return self.msg.config(text="No adapter found." if d is None else
-                                   f"Adapter is on the Wi-Fi driver ({d}), not WinUSB. Press Fix driver.", fg=BAD)
+        d = self.driver()  # SLAM has its own console: it reports a bad adapter itself, so only a cached hint here
+        if d not in (None, "WinUSB"):
+            return self.msg.config(text=f"Adapter is on the Wi-Fi driver ({d}), not WinUSB. Press Fix driver.", fg=BAD)
         args = [SLAM_PY, "live_slam.py", "--mhz", str(self.mhz.get()), "--rate", str(self.rate.get())]
         args += self.gain_args()
         if self.comb.get():
@@ -205,42 +216,122 @@ class App:
         self.msg.config(text=f"3D SLAM on {self.mhz.get()} MHz: the Rerun window opens in a few seconds. "
                              "Lens not calibrated yet, so the shape is approximate.", fg=DIM)
 
-    def start(self, mode):
-        self.stop()
-        if not os.path.exists(EXE):
-            return self.msg.config(text=f"Not built yet: {EXE}", fg=BAD)
-        d = self.driver()
-        if d is None:
-            return self.msg.config(text="No adapter found. Plug in the T4U v3 / T3U / T3U Plus.", fg=BAD)
-        if d != "WinUSB":
-            return self.msg.config(text=f"Adapter is on the Wi-Fi driver ({d}), not WinUSB. Press Fix driver.", fg=BAD)
-        args = [EXE, "--frames", "--watch-rate", str(self.rate.get())]
-        args += ["--scan"] if mode == "scan" else ["--watch", str(self.mhz.get())]
-        args += self.gain_args()
+    # ---- the one radio process: opened when the launcher starts, so Watch is a tune and not a 5 s bring-up ----
+    def radio_args(self):
+        """kp_live's arguments from the current settings. Main thread only: Tk variables are not thread-safe."""
+        args = [EXE, "--frames", "--ctl", "--watch-rate", str(self.rate.get()), "--gain",
+                "auto" if self.gain_auto.get() else str(self.gain_db.get())]
         if self.comb.get():
             args.append("--comb")
-        nowin = subprocess.CREATE_NO_WINDOW
+        return args
+
+    def ensure_radio(self, args):
+        """True when a live kp_live --ctl is there (started, or already running)."""
+        if self.kp and self.kp.poll() is None:
+            return True
+        if not os.path.exists(EXE):
+            self.msg.config(text=f"Not built yet: {EXE}", fg=BAD)
+            return False
         try:
-            self.kp = subprocess.Popen(args, cwd=os.path.dirname(EXE), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       creationflags=nowin)
-            self.ff = subprocess.Popen(viewer_cmd(720, 480, "kepyur"), stdin=self.kp.stdout, creationflags=nowin)
-        except FileNotFoundError as e:
-            self.stop()
-            return self.msg.config(text=f"{e.filename} not found: build the tools, or install FFmpeg for the "
-                                        f"fallback viewer (KP_VIEWER=ffplay).", fg=BAD)
-        self.kp.stdout.close()  # the viewer owns the pipe now
+            self.kp = subprocess.Popen(args, cwd=os.path.dirname(EXE), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError as e:
+            self.kp = None
+            self.msg.config(text=f"kp_live did not start: {e}", fg=BAD)
+            return False
         threading.Thread(target=self.read_status, args=(self.kp,), daemon=True).start()
+        self.kp_ready = False
+        return True
+
+    def send(self, cmd):
+        """A command to the radio (see kp_live --ctl): watch <mhz>, scan, stop, gain, comb, rate, quit."""
+        if self.kp and self.kp.poll() is None:
+            try:
+                self.kp.stdin.write((cmd + "\n").encode())
+                self.kp.stdin.flush()
+            except OSError:
+                pass
+
+    def ensure_viewer(self):
+        """The window the frames go to. It has to be spawned with the radio's stdout, and the pipe cannot be
+        re-attached once its window is gone: one viewer per radio process."""
+        if self.ff and self.ff.poll() is None:
+            return True
+        if not self.kp or self.kp.poll() is not None or self.kp.stdout is None:
+            return False
+        try:
+            self.ff = subprocess.Popen(viewer_cmd(720, 480, "kepyur"), stdin=self.kp.stdout,
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+        except (FileNotFoundError, OSError) as e:
+            self.msg.config(text=f"{getattr(e, 'filename', e)} would not start: build the tools, or install "
+                                 f"FFmpeg for the fallback viewer (KP_VIEWER=ffplay).", fg=BAD)
+            return False
+        self.kp.stdout.close()  # the window owns the read end now (we could not re-attach it anyway)
+        self.kp.stdout = None
+        return True
+
+    def start(self, mode):
+        radio_alive = self.kp is not None and self.kp.poll() is None
+        viewer_alive = self.ff is not None and self.ff.poll() is None
+        if radio_alive and not viewer_alive and self.kp.stdout is None:
+            self.quit_radio()  # the window's end of the pipe is closed: only a new radio can have a new window
+            radio_alive = False
+        if not radio_alive:
+            self.last_error = None
+            if not self.ensure_radio(self.radio_args()):
+                return self.msg.config(text=f"kp_live did not start: see {LOG}", fg=BAD)
+        if not self.ensure_viewer():
+            return
+        self.send("comb " + ("1" if self.comb.get() else "0"))
+        self.send("rate " + str(self.rate.get()))
+        self.send("gain " + ("auto" if self.gain_auto.get() else str(self.gain_db.get())))
+        self.send("scan" if mode == "scan" else f"watch {self.mhz.get()}")
+        self.active = True
         self.b_stop.config(state="normal")
         self.msg.config(text=("Scanning… then watching the strongest signal." if mode == "scan"
                               else f"Watching {self.mhz.get()} MHz."), fg=DIM)
         self.light.config(text="● starting", fg=ACC)
 
+    def say(self, text, fg=DIM):
+        """A message from a thread: Tk lives on the main thread, so it goes through the queue to poll()."""
+        self.q.put(("msg", text, fg))
+
+    def boot(self, radio_argv):
+        """What the launcher does while you pick a channel: open the adapter, so Watch is a tune rather than a
+        five-second bring-up. A thread: it touches no Tk object, only say().
+
+        No driver probe here. Asking Windows for the adapter's service means starting PowerShell and Get-PnpDevice,
+        which costs anything from a second to twenty (WMI cold start) - and if the adapter cannot be opened,
+        kp_live says so and the log line is shown instead. Press Fix driver if it is on the Wi-Fi driver.
+        """
+        if not os.path.exists(EXE):
+            return self.say(f"Not built yet: {EXE}", BAD)
+        if not self.ensure_radio(radio_argv):
+            return self.say(f"kp_live did not start: see {LOG}", BAD)
+        self.say("Opening the adapter…")
+        # the bring-up is ~5.7 s on this PC; the status lines say when it is done (open:true)
+        for _ in range(240):
+            time.sleep(0.25)
+            if self.kp is None or self.kp.poll() is not None:
+                return self.say(f"{self.last_error or 'kp_live stopped.'} Details: {LOG}", BAD)
+            if self.kp_ready:
+                return self.say("Adapter ready: pick a channel or press Scan, then Watch.", OK)
+        self.say("The adapter is taking long; details in the log.", BAD)
+
     def read_status(self, kp):
+        """Every line to the UI; the status line to the log only once a second (the radio prints it 4x a second for
+        a responsive window, which would be megabytes an hour in the file)."""
+        last_log = 0.0
         with open(LOG, "w", encoding="utf-8", errors="replace") as log:
             for raw in kp.stderr:
                 line = raw.decode("utf-8", "replace").rstrip()
-                log.write(line + "\n")
-                log.flush()
+                now = time.perf_counter()
+                if not line.startswith("{") or now - last_log >= 1.0:
+                    log.write(line + "\n")
+                    log.flush()
+                    last_log = now
+                if not line.startswith("{") and ("failed" in line.lower() or "error" in line.lower()):
+                    self.last_error = line[-160:]
                 self.q.put(line)
         self.q.put(None)
 
@@ -250,6 +341,9 @@ class App:
                 line = self.q.get_nowait()
                 if line is None:
                     self.ended()
+                elif isinstance(line, tuple):  # ("msg", text, colour) from a thread
+                    if not (self.active and line[1].startswith("Adapter ready")):
+                        self.msg.config(text=line[1], fg=line[2])
                 elif line.startswith("{"):
                     try:
                         self.show(json.loads(line))
@@ -265,6 +359,9 @@ class App:
         v = s.get("video", {})
         hz = s.get("watch_hz") or s.get("freq_hz") or 0
         mode = s.get("mode", "")
+        if s.get("open"):
+            self.kp_ready = True
+        reconnecting = s.get("rx_running") is False
         if mode == "scan":
             self.vals["freq"].config(text=f"scanning {s.get('scan_step', 0)}/{s.get('scan_steps', '?')}")
         else:
@@ -285,9 +382,14 @@ class App:
             self.vals["age"].config(text=f"{age} ms" + (f"  queued {q}" if q else ""), fg=FG if age <= 5 else BAD)
         self.vals["fps"].config(text=f"{v.get('fps', s.get('fps', 0)):.1f}" if isinstance(v.get('fps', s.get('fps')), (int, float)) else "–")
         self.vals["load"].config(text=f"{s.get('dsp_load', 0) * 100:.0f}% / {s.get('decode_load', 0) * 100:.0f}%")
-        self.vals["usb"].config(text=f"USB {'3' if s.get('usb3') else '2'} / {s.get('restarts', 0)}",
-                                fg=FG if s.get("usb3", True) else BAD)
-        self.light.config(text="● locked" if locked else f"● {mode or 'running'}", fg=OK if locked else ACC)
+        self.vals["usb"].config(text=f"USB {'3' if s.get('usb3') else '2'} / {s.get('restarts', 0)}" +
+                                     (f" / {s['reconnects']} back" if s.get("reconnects") else ""),
+                                fg=BAD if reconnecting or not s.get("usb3", True) else FG)
+        if reconnecting:
+            self.msg.config(text="Signal lost: restarting the stream…", fg=BAD)
+            self.light.config(text="● reconnecting", fg=BAD)
+        else:
+            self.light.config(text="● locked" if locked else f"● {mode or 'running'}", fg=OK if locked else ACC)
 
     def ended(self):
         code = self.kp.poll() if self.kp else None
@@ -295,8 +397,20 @@ class App:
         if code not in (None, 0):
             self.msg.config(text=f"kp_live stopped (code {code}). Adapter on WinUSB? Details: {LOG}", fg=BAD)
 
+    def quit_radio(self):
+        """Let go of the adapter: the bring-up was ~5 s, so this is kept for SLAM and for quitting."""
+        if self.kp and self.kp.poll() is None:
+            self.send("quit")
+            try:
+                self.kp.wait(3)  # it closes the adapter itself
+            except subprocess.TimeoutExpired:
+                self.kp.kill()
+        self.kp = None
+        self.kp_ready = False
+
     def stop(self):
-        # closing ffplay ends kp_live cleanly (its frame writes fail), which releases the adapter
+        # the adapter stays open (the next Watch is a tune); the window goes, and with it the frame pipe, so the
+        # radio process has to go too - a new one is opened on the next Watch
         if self.slam and self.slam.poll() is None:
             self.slam.terminate()  # its kp_live child exits when its frame pipe closes
             try:
@@ -306,12 +420,9 @@ class App:
         self.slam = None
         if self.ff and self.ff.poll() is None:
             self.ff.kill()
-        if self.kp and self.kp.poll() is None:
-            try:
-                self.kp.wait(3)  # let it close the adapter itself
-            except subprocess.TimeoutExpired:
-                self.kp.kill()
-        self.kp = self.ff = None
+        self.ff = None
+        self.quit_radio()
+        self.active = False
         self.b_stop.config(state="disabled")
         self.light.config(text="● idle", fg=DIM)
 

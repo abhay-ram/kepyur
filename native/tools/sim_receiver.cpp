@@ -89,6 +89,7 @@ void Receiver::close() {
 
 void Receiver::start(BankSink sink) {
   _sink = std::move(sink);
+  if (_worker.joinable()) _worker.join();  // a worker that ended itself (KP_SIM_DIE_AFTER): reuse the slot
   _active = true;
   _worker = std::thread([this] { worker(); });
 }
@@ -136,10 +137,22 @@ void Receiver::worker() {
   uint64_t seq = 0;
   double ph = 0;
   auto t_next = std::chrono::steady_clock::now();
+  const auto worker_start = std::chrono::steady_clock::now();
+  // KP_SIM_DIE_AFTER=3: the stream ends after three seconds, as the real one does on a weak signal (a run of
+  // faults), so Radio's recovery (recover()) can be tested without the adapter.
+  const char *die = std::getenv("KP_SIM_DIE_AFTER");
+  const double die_after = die ? std::atof(die) : -1;
   RxSettings s;
   BankMeta m;
   bool first = true;
   while (_active) {
+    if (die_after >= 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - worker_start).count() > die_after) {
+      std::lock_guard<std::mutex> l(_m);
+      _st.error = "simulated loss of signal";
+      _active = false;  // the stream is over: the radio sees a receiver that is not running
+      return;
+    }
     bool restart;
     {
       std::lock_guard<std::mutex> l(_m);

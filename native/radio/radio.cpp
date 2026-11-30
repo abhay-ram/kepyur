@@ -40,6 +40,9 @@ constexpr int64_t kSnrEveryMs = 500;  // live SNR while watching (~2 % of a core
 constexpr double kSnrSpan = 8e6;      // +- span the BW20 RX filter passes flat (-3 dB at ~9.2 MHz)
 constexpr int kFallbackFaults = 3;
 constexpr int64_t kFallbackWindowMs = 5000;
+// A stream that ended is started again this soon (a weak signal drops the stream and the picture comes back on
+// its own; the receiver's own retry is what takes the seconds, so this only paces how often we ask).
+constexpr int64_t kRecoverMs = 700;
 
 // Raise this thread's priority (the USB stream thread must never miss a chip deadline; the DSP thread
 // must keep up). Best effort: logs what the OS allowed.
@@ -63,7 +66,12 @@ std::vector<double> scan_plan() {
 }
 }  // namespace
 
-Radio::Radio(FrameSink frames) : _frames(std::move(frames)) {}
+Radio::Radio(FrameSink frames) : _frames(std::move(frames)) {
+  // the receiver's sink, kept as a member: after a fault (recover) the stream is started again with it
+  _sink = [this](const uint8_t *b, size_t n, const wsdr::BankMeta &m) {
+    on_bank(b, n, m.seq, m.gen, m.fs, m.centre_hz, m.shift_hz);
+  };
+}
 
 Radio::~Radio() { close(); }
 
@@ -120,9 +128,7 @@ void Radio::open(int fd) {
   _ddropped = 0;
   _dsp = std::thread([this] { dsp_loop(); });
   _decoder = std::thread([this] { decode_loop(); });
-  _rx->start([this](const uint8_t *b, size_t n, const wsdr::BankMeta &m) {
-    on_bank(b, n, m.seq, m.gen, m.fs, m.centre_hz, m.shift_hz);
-  });
+  _rx->start(_sink);
 }
 
 void Radio::close() {
@@ -267,6 +273,10 @@ void Radio::dsp_loop() {
       _qcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_q.empty() || _stop; });
       if (_q.empty()) {
         if (_rx && !_rx->status().running) {
+          // The stream ended: on a weak signal the receiver gives up after a few faults in a row, and after an
+          // unplug the whole session is gone. Start it again here rather than leaving a dead session behind - a
+          // start() after Lost/Error makes a new worker - so a dropout costs a second, not a restart of the app.
+          if (recover()) continue;
           KP_LOGE("radio: receiver stopped: %s", _rx->status().error.c_str());
           break;
         }
@@ -400,6 +410,34 @@ void Radio::watch_gain() {
   KP_LOGI("radio: gain to %.0f dB: the stream %s (shape %+.3f off round, size %.0f counts)", s.gain_db,
           s.gain_db < GainControl::kHigh ? "is clipped" : "has room again", _gain.shape(), _gain.size());
   _rx->set(s);
+}
+
+// A stream that ended (a weak signal's run of faults, or the adapter going away). True when a new run was asked
+// for: after Lost the session itself is dead, and a start() would throw, so then it is left to the caller.
+bool Radio::recover() {
+  if (_stop) return false;
+  const int64_t t = now_ms();
+  if (t - _recover_t_ms < kRecoverMs) {  // not yet: let the old one settle
+    std::this_thread::sleep_for(std::chrono::milliseconds(kRecoverMs - (t - _recover_t_ms)));
+    return true;
+  }
+  const wsdr::RxStatus st = _rx->status();
+  try {
+    _rx->start(_sink);
+  } catch (const std::exception &e) {
+    KP_LOGE("radio: the stream cannot be started again (%s), last state %s: %s", e.what(),
+            wsdr::rx_state_name(st.state), st.error.c_str());
+    return false;
+  }
+  _recover_t_ms = now_ms();
+  _reconnects++;
+  {
+    std::lock_guard<std::mutex> l(_m);
+    _mode_epoch++;  // the DSP thread sets the radio up again (and a watch builds a new decoder)
+  }
+  KP_LOGW("radio: stream restarted after %s (%s), reconnect %llu", wsdr::rx_state_name(st.state), st.error.c_str(),
+          (unsigned long long)_reconnects);
+  return true;
 }
 
 void Radio::measure_snr(const std::vector<cf> &iq, double fs) {
@@ -730,6 +768,7 @@ std::string Radio::status_json() {
     << ",\"watch_hz\":" << _watch_hz << ",\"fs\":" << rs.fs << ",\"banks\":" << _banks.load()
     << ",\"dropped\":" << _dropped.load() << ",\"decode_dropped\":" << _ddropped.load()
     << ",\"restarts\":" << rs.restarts << ",\"late_banks\":" << rs.late_banks << ",\"damaged_banks\":" << rs.damaged_banks << ",\"dsp_load\":" << _load << ",\"decode_load\":" << _dload
+    << ",\"reconnects\":" << _reconnects << ",\"rx_running\":" << (rs.running ? "true" : "false")
     << ",\"watch_msps\":" << (_mode == Mode::Watch ? wsdr::Receiver::rate_of(_req_rate) / 1e6 : 0)
     << ",\"fallback\":" << (_fallback ? "true" : "false")
     // The gain in use (db, as the receiver was last given it) and whether the radio picks it (gain_control.h);

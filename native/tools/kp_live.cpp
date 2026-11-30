@@ -6,12 +6,18 @@
 //                                          or one fixed gain in dB (0..~49), written while streaming either way
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
+//   kp_live --ctl --frames                  open the adapter and then take commands on stdin, one per line:
+//                                             watch <mhz> | scan | stop | gain <auto|db> | comb <0|1> |
+//                                             rate <1|2> | quit        (end of stdin is quit too)
+//                                           This is what the launcher uses: the bring-up costs ~5 s, so it happens
+//                                           once at launch and a watch after that is a tune.
 // Env: KP_APP_GAIN=0 (debug) hands --gain auto back to the chip's own AGC, to see its steps beside this one's.
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <string>
 #include <thread>
 
@@ -27,6 +33,8 @@
 #include <io.h>
 #include <windows.h>
 #include <timeapi.h>
+#else
+#include <unistd.h>
 #endif
 
 using namespace kp;
@@ -64,7 +72,7 @@ int main(int argc, char **argv) {
   double mhz = 5769, secs = 60;
   int rate = 1;
   int watch_rate = 1;  // 40 MS/s (--watch-rate 2: 20 MS/s)
-  bool frames = false, usb3 = true, comb = false;
+  bool frames = false, usb3 = true, comb = false, ctl = false;
   double gain = -1;  // < 0: the radio picks it (gain_control.h); else fixed in dB. The chip's own AGC is never on.
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
@@ -73,6 +81,7 @@ int main(int argc, char **argv) {
     else if (k == "--test" && i + 2 < argc) { mode = "test"; rate = std::atoi(argv[++i]); secs = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
     else if (k == "--comb") comb = true;
+    else if (k == "--ctl") ctl = true;
     // --gain auto (the default) or a fixed gain in dB (0..~49), AGC off either way
     else if (k == "--gain" && i + 1 < argc) {
       const std::string g = argv[++i];
@@ -81,7 +90,7 @@ int main(int argc, char **argv) {
     else if (k == "--no-usb3") usb3 = false;
     else if (k == "--watch-rate" && i + 1 < argc) watch_rate = std::atoi(argv[++i]);
     else if (k == "-v") set_log_debug(true);
-    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS] [--frames] [--comb] [--gain auto|DB] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--frames] [--comb] [--gain auto|DB] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
@@ -91,13 +100,23 @@ int main(int argc, char **argv) {
 #else
   std::signal(SIGPIPE, [](int) { g_stop = true; });
 #endif
+  int64_t first_frame_ms = -1;
+  int64_t open_done_ms = 0;
   Radio radio([&](const Frame &f) {
     if (frames && !g_stop) {
       const size_t n = static_cast<size_t>(f.width) * f.height * 4;
-      if (std::fwrite(f.data, 1, n, stdout) != n || std::fflush(stdout) != 0) g_stop = true;  // player closed
+      if (std::fwrite(f.data, 1, n, stdout) != n || std::fflush(stdout) != 0) {
+        g_stop = true;  // the viewer went away: end, as before (a --ctl session keeps its adapter, see below)
+      }
+      if (first_frame_ms < 0) {
+        first_frame_ms = now_ms();
+        KP_LOGI("startup: first frame %lld ms after the adapter came up", (long long)(first_frame_ms - open_done_ms));
+      }
     }
   });
+  const int64_t t_usb3 = now_ms();
   if (usb3 && !std::getenv("KP_SIM_FILE")) try_usb3();
+  if (usb3 && !std::getenv("KP_SIM_FILE")) KP_LOGI("startup: usb 3 check %lld ms", (long long)(now_ms() - t_usb3));
   try {
     radio.open(-1);
   } catch (const std::exception &e) {
@@ -108,16 +127,64 @@ int main(int argc, char **argv) {
   radio.set_comb(comb);
   radio.set_gain(gain);
   if (const char *e = std::getenv("KP_APP_GAIN")) radio.set_app_gain(*e != '0');  // debug: the chip's own AGC
-  if (mode == "scan") radio.scan();
-  else if (mode == "watch") radio.watch(mhz * 1e6);
-  else radio.stream_test(rate, secs);
+  open_done_ms = now_ms();
+  KP_LOGI("startup: adapter up %lld ms after the process started", (long long)(open_done_ms - t_usb3));
+
+  double watching_hz = 0;  // the last watch, so comb/rate can be applied to it without a new command
+  // the status line: once a second (four times in --ctl, for a responsive window), and right after a command
+  const auto print_status = [&radio] { std::fprintf(stderr, "%s\n", radio.status_json().c_str()); };
+  if (ctl) {
+    // commands on stdin, one per line (the launcher's job above; see the header)
+    std::thread([&] {
+      std::string line;
+      while (std::getline(std::cin, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        const size_t sp = line.find(' ');
+        const std::string cmd = line.substr(0, sp), arg = sp == std::string::npos ? "" : line.substr(sp + 1);
+        if (cmd == "watch" && !arg.empty()) {
+          watching_hz = std::atof(arg.c_str()) * 1e6;
+          radio.watch(watching_hz);
+          KP_LOGI("ctl: watch %.3f MHz", watching_hz / 1e6);
+        } else if (cmd == "scan") {
+          radio.scan(watching_hz);
+          KP_LOGI("ctl: scan");
+        } else if (cmd == "stop") {
+          radio.idle();
+          KP_LOGI("ctl: stop");
+        } else if (cmd == "gain" && !arg.empty()) {
+          radio.set_gain(arg == "auto" || arg == "app" ? -1 : std::atof(arg.c_str()));
+          if (watching_hz > 0) radio.watch(watching_hz);  // take it now, not at the next watch
+          KP_LOGI("ctl: gain %s", arg.c_str());
+        } else if (cmd == "comb" && !arg.empty()) {
+          radio.set_comb(arg != "0");
+          if (watching_hz > 0) radio.watch(watching_hz);  // a new decoder takes the comb
+          KP_LOGI("ctl: comb %d", arg != "0" ? 1 : 0);
+        } else if (cmd == "rate" && !arg.empty()) {
+          radio.set_watch_rate(std::atoi(arg.c_str()));
+          if (watching_hz > 0) radio.watch(watching_hz);
+          KP_LOGI("ctl: rate %s", arg.c_str());
+        } else if (cmd == "quit" || cmd.empty()) {
+          break;
+        }
+        print_status();  // don't make the window wait for the next one
+      }
+      g_stop = true;  // stdin ended (the launcher went away)
+    }).detach();
+  } else if (mode == "scan") {
+    radio.scan();
+  } else if (mode == "watch") {
+    radio.watch(mhz * 1e6);
+  } else {
+    radio.stream_test(rate, secs);
+  }
   const auto t0 = std::chrono::steady_clock::now();
   while (!g_stop) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(ctl ? 250 : 1000));
     const std::string st = radio.status_json();
     std::fprintf(stderr, "%s\n", st.c_str());
-    if (mode == "test" && st.find("\"done\":true") != std::string::npos) break;
-    if (mode == "test" && std::chrono::steady_clock::now() - t0 > std::chrono::duration<double>(secs + 30)) break;
+    if (!ctl && mode == "test" && st.find("\"done\":true") != std::string::npos) break;
+    if (!ctl && mode == "test" && std::chrono::steady_clock::now() - t0 > std::chrono::duration<double>(secs + 30))
+      break;
   }
   radio.close();
   return 0;

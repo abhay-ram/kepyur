@@ -119,6 +119,15 @@ then Watch. It needs a Python 3 with tkinter (`pyw.exe`, or pass `-Python <pytho
 rebuilds `kepyur.ico` from the Android icon art. `kepyur.bat` (channel, gain) and `scripts\kp-live.cmd` still
 start the video directly.
 
+**Watch is a tune, not a bring-up.** The adapter costs ~5.7 s to open (firmware, calibrations, PHY tables), so the
+launcher opens it once when it starts — while you pick a channel — and then sends `kp_live --ctl` commands: `watch
+<mhz>`, `scan`, `stop`, `gain`, `comb`, `rate`. Measured here: adapter ready ~6 s after the launcher opens, and
+**Watch → watching ~0.2 s** instead of ~6 s. No PowerShell driver probe is on that path either (asking Windows for
+the adapter's service can cost a second to twenty); if the adapter cannot be opened, kp_live's own error is shown
+and Fix driver is there for the driver case. `stop` lets go of the adapter; a dropout on a weak signal is recovered
+by the radio itself (`recover()`: the stream is started again every ~0.7 s, the decoder re-acquires, the status has
+`reconnects` and the launcher shows "reconnecting"). Idle with the adapter open costs 0.3 % of one core.
+
 **Gain.** The chip's own gain control is made for Wi-Fi frames and steps thousands of times a second on an
 FM video signal, which draws black streaks and noise in the picture; at close range it keeps the gain too
 high and the clipped stream shows white sparkles on edges. So it is off, and `--gain` picks the gain
