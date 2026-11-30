@@ -95,6 +95,21 @@ the delay follows the frame size (343 ms at 320x240, 102 ms at 1440x960), and a 
 What remains in front of the decoder is not measured yet: the camera's own delay, the 16.7 ms of one NTSC field
 held by the frame, and the demod/decode of the bank in hand (~1-3 ms).
 
+The other half of that, inside the radio, is measured too: the status JSON has `frame_age_ms`, the time from the
+arrival of the bank a picture was demodulated from to the frame leaving the sink, plus `usb_queue` / `decode_queue`
+in banks. On the simulator it reads 0-1 ms (the decoder now emits a field at its own last active line instead of
+waiting for the next field's vsync). So of what kepyur controls, ~11 ms of the picture's age is the window and
+under 1 ms is the rest; the field and the camera are not kepyur's.
+
+`scripts/make-video-test-iq.py` writes a synthetic NTSC composite-video IQ recording of any length, so all of this
+can be measured, and the decoder and the gain exercised, without an adapter or a VTX:
+
+```bat
+python scripts\make-video-test-iq.py --fields 120 build\windows\video-test.cs16
+set KP_SIM_FILE=build\windows\video-test.cs16
+build\windows\kp_sim.exe --watch 5770 --frames | build\windows\kp_view.exe
+```
+
 **Launching.** `scripts\make-shortcut.ps1` puts a **kepyur** shortcut on the Desktop and in the Start Menu: the
 launcher window (`kepyur_gui.pyw`) with its own icon and no console, opening idle — pick a channel or press Scan,
 then Watch. It needs a Python 3 with tkinter (`pyw.exe`, or pass `-Python <pythonw.exe>`); `scripts\make-icon.py`

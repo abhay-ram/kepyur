@@ -217,6 +217,7 @@ private:
   bool haveA = false, haveB = false;
   int cur_field = -1;
   int64_t field_line0 = 0;
+  bool field_emitted = false;  // the field being drawn has had its frame out (emit_field)
   uint64_t frames_out = 0, fields_seen = 0;
   std::vector<uint32_t> hist;
   double hlo = -8, hhi = 8;
@@ -284,6 +285,7 @@ private:
     lines = lines_locked = 0;
     cur_field = -1;
     haveA = haveB = false;
+    field_emitted = false;
     recent_n = recent_locked = recent_pos = 0;
     line_start = -1;
     gated_lines = 0;
@@ -412,7 +414,11 @@ private:
       }
       const float score = static_cast<float>(good.size()) / (edges.size() - 1);
       KP_LOGD("video acq: sign %+.0f tip %.2f blank %.2f, %zu pulses, score %.2f", sgn, t, b, edges.size(), score);
-      if (score > best && !good.empty()) {
+      // Ties are broken towards the sync tip furthest from 0 Hz: on an FM video signal the tip is the band's
+      // extreme while the blank level is not. Without it a signal whose back porch happens to be about as wide as
+      // the hsync acquires upside down (score equal both ways), and then nothing locks.
+      const bool better = score > best + 1e-3f || (score > best - 1e-3f && std::fabs(t) > std::fabs(bt));
+      if (better && !good.empty()) {
         best = score;
         bs = sgn;
         bt = t;
@@ -492,6 +498,16 @@ private:
     bool pal_v = false;
     const bool col = o.colour && locked_line && burst(ls, pal_v);
     draw_line(ls, k, col, pal_v, false, false, c_phase, c_mag);
+    if (k == std_->active - 1) emit_field();  // the picture is whole: no need to wait for the next field's vsync
+  }
+
+  // The field that is being drawn, once its last active line is in. Until this is called, the field start does it
+  // (the fallback: lines lost before the end of the field still show, one vertical interval later).
+  void emit_field() {
+    if (!o.fields || field_emitted || cur_field < 0) return;
+    field_emitted = true;
+    const std::vector<uint8_t> &f = cur_field == 0 ? fieldA : fieldB;
+    emit(f, f);
   }
 
   // NTSC comb: line k is measured now (levels, burst) and the previous one, k - 1, is drawn, combed with
@@ -517,6 +533,7 @@ private:
         return m.ok && x.ok && x.field == m.field && x.k == m.k + dk && x.epoch == m.epoch;
       };
       draw_line(m.ls, m.k, m.col, false, pair(comb_up, -1), pair(cur, 1), m.phase, m.mag);
+      if (m.k == std_->active - 1) emit_field();  // the last line is drawn one line late: the picture is whole
     }
     comb_up = comb_mid;
     comb_mid = cur;
@@ -665,11 +682,11 @@ private:
       const bool odd = std::fabs(ph) < 0.25;
       if (cur_field == 0) {
         haveA = true;
-        if (o.fields) emit(fieldA, fieldA);
+        if (o.fields && !field_emitted) emit(fieldA, fieldA);
       }
       if (cur_field == 1) {
         haveB = true;
-        if (o.fields) emit(fieldB, fieldB);
+        if (o.fields && !field_emitted) emit(fieldB, fieldB);
       }
       if (!o.fields && haveA && haveB) {
         emit(fieldA, fieldB);
@@ -677,6 +694,7 @@ private:
       }
       cur_field = odd ? 0 : 1;
       field_line0 = static_cast<int64_t>(line_idx);
+      field_emitted = false;  // the new field's picture has not been shown yet
       fields_seen++;
       if (odd) haveB = false;  // a frame is A then B
     }

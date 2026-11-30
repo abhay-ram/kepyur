@@ -172,7 +172,7 @@ void Radio::on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, doub
       _q.pop_front();
       _dropped++;
     }
-    _q.push_back(Bank{std::move(v), seq, gen, fs, centre, shift});
+    _q.push_back(Bank{std::move(v), seq, gen, fs, centre, shift, now_ms()});
   }
   _banks++;
   _qcv.notify_one();
@@ -353,10 +353,10 @@ void Radio::dsp_loop() {
       _busy_s = 0;
       _load_t0_ms = t;
       if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
-        KP_LOGI("status: watch %.1f MHz, gain %.0f dB (changed %u times), stream %.0f counts, cpu demod %.0f%% "
-                "decode %.0f%%, dropped usb %llu decode %llu, restarts %llu, late %llu damaged %llu, %s %s lock "
-                "%.2f fps %.0f, acq %llu lost %llu rephase %llu", _watch_hz / 1e6, _gain.asked_db(),
-                _rx ? _rx->status().live_gains : 0, _gain.size(), _load * 100, _dload * 100,
+        KP_LOGI("status: watch %.1f MHz, gain %.0f dB (changed %u times), stream %.0f counts, frame %.1f ms, cpu "
+                "demod %.0f%% decode %.0f%%, dropped usb %llu decode %llu, restarts %llu, late %llu damaged %llu, "
+                "%s %s lock %.2f fps %.0f, acq %llu lost %llu rephase %llu", _watch_hz / 1e6, _gain.asked_db(),
+                _rx ? _rx->status().live_gains : 0, _gain.size(), double(_frame_age_ms), _load * 100, _dload * 100,
                 (unsigned long long)_dropped.load(), (unsigned long long)_ddropped.load(),
                 (unsigned long long)(_rx ? _rx->status().restarts : 0),
                 (unsigned long long)(_rx ? _rx->status().late_banks : 0),
@@ -432,7 +432,11 @@ void Radio::handle_watch(Bank &b) {
   if (!_fe || b.fs != _fe_fs || b.shift_hz != _fe_shift) {
     DecoderOpts o;
     o.comb = _watch_comb;
-    _fe = std::make_shared<FrontEnd>(b.fs, b.shift_hz, _frames, o);
+    // the sink, timed: how long after the bank it was demodulated from the picture comes out (frame_age_ms)
+    _fe = std::make_shared<FrontEnd>(b.fs, b.shift_hz, [this](const Frame &f) {
+      _frame_age_ms = now_ms() - _decoding_t_ms;
+      _frames(f);
+    }, o);
     _fe_fs = b.fs;
     _fe_shift = b.shift_hz;
   } else if (b.gen != _fe_gen) {
@@ -463,7 +467,7 @@ void Radio::handle_watch(Bank &b) {
       _dq.pop_front();
       _ddropped++;
     }
-    _dq.push_back(DBlock{_fe, std::move(d)});
+    _dq.push_back(DBlock{_fe, std::move(d), b.t_ms});
   }
   _dqcv.notify_one();
 }
@@ -536,6 +540,7 @@ void Radio::decode_loop() {
       _frames_at_last = 0;
       _fps_t0_ms = now_ms();
     }
+    _decoding_t_ms = blk.t_ms;  // the sink reads it (frame_age_ms)
     cur->decode(blk.d.data(), blk.d.size());
     busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
     {
@@ -733,6 +738,20 @@ std::string Radio::status_json() {
     << ",\"gain_db\":" << _gain.asked_db() << ",\"gain_auto\":" << (_gain.automatic() ? "true" : "false")
     << ",\"gain_changes\":" << rs.live_gains << ",\"stream_size\":" << _gain.size();
   if (_mode == Mode::Watch && _snr_db >= 0) o << ",\"snr_db\":" << _snr_db;
+  if (_mode == Mode::Watch && _frame_age_ms >= 0) {
+    // what the DSP and the decoder queue add: from the bank the picture was demodulated from to the sink
+    o << ",\"frame_age_ms\":" << _frame_age_ms.load();
+    size_t qb, qd;
+    {
+      std::lock_guard<std::mutex> q(_qm);
+      qb = _q.size();
+    }
+    {
+      std::lock_guard<std::mutex> q(_dqm);
+      qd = _dq.size();
+    }
+    o << ",\"usb_queue\":" << qb << ",\"decode_queue\":" << qd;
+  }
   if (_mode == Mode::Scan) o << ",\"scan_step\":" << _step << ",\"scan_steps\":" << _plan.size();
   o << ",\"video\":{\"locked\":" << (!_vstats.acquiring && _vstats.lock_recent > 0.5f ? "true" : "false")
     << ",\"lock\":" << _vstats.lock_recent << ",\"std\":" << jstr(_vstats.std_name) << ",\"fps\":" << _fps

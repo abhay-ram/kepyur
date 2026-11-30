@@ -81,6 +81,7 @@ private:
     uint64_t seq;
     uint32_t gen;
     double fs, centre_hz, shift_hz;
+    int64_t t_ms = 0;  // steady-clock ms when the stream thread handed it over (frame_age_ms is from here)
   };
   void dsp_loop();
   void decode_loop();
@@ -136,6 +137,7 @@ private:
   struct DBlock {
     std::shared_ptr<FrontEnd> fe;
     std::vector<float> d;
+    int64_t t_ms = 0;  // the bank it was demodulated from, for the frame's age
   };
   std::thread _decoder;
   std::mutex _dqm;
@@ -182,6 +184,10 @@ private:
   uint64_t _frames_at_last = 0;
   int64_t _fps_t0_ms = 0;
   float _fps = 0;
+  // the picture's age: from the arrival of the bank it was demodulated from to the sink, i.e. what the DSP and the
+  // decoder queue add to what the stream already is (the field itself is one field old by construction).
+  int64_t _decoding_t_ms = 0;              // the bank the decode thread is on (decode thread's)
+  std::atomic<int64_t> _frame_age_ms{-1};  // the last frame's (any thread)
 };
 
 int64_t now_ms();

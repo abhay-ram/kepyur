@@ -119,9 +119,18 @@ RxStatus Receiver::status() const {
   return s;
 }
 
+// A cheap noise sample in [-3, 3): std::normal_distribution costs ~100 ns a call, and two per sample kept the
+// sim from keeping real time at 40 MS/s (3111 banks a second against the 4882 the paper clock asks for), which
+// showed up as a fixture played 2.2x slow.
+inline float fast_noise(uint32_t &s) {
+  s ^= s << 13;
+  s ^= s >> 17;
+  s ^= s << 5;
+  return static_cast<float>(static_cast<int32_t>(s) >> 8) * (3.0f / 8388608.0f);
+}
+
 void Receiver::worker() {
-  std::mt19937 rng(7);
-  std::normal_distribution<float> nd(0, 1);
+  uint32_t rng = 7;
   const size_t N = Stream8822b::kBankSamples;
   std::vector<uint8_t> bank(N * 8);
   uint64_t seq = 0;
@@ -181,8 +190,8 @@ void Receiver::worker() {
         }
         lo *= rot;
       }
-      re = re / dec * gain_scale + 3 * nd(rng);  // a little noise so empty steps have a floor
-      im = im / dec * gain_scale + 3 * nd(rng);
+      re = re / dec * gain_scale + fast_noise(rng);  // a little noise so empty steps have a floor
+      im = im / dec * gain_scale + fast_noise(rng);
       // the LA's 12-bit limit, where a stream too loud for the gain in use is cut off
       re = std::max(-2047.f, std::min(2047.f, re));
       im = std::max(-2047.f, std::min(2047.f, im));
