@@ -51,8 +51,9 @@ def grey_at(t_ms):
 
 
 # ---- the writer: 720x480 frames of one grey, at the frame rate the app uses ----
-def write_frames(pipe, size, fps, stop, sends, burst=0, burst_at=0.0):
-    """One frame per period; `burst` frames with no pacing at burst_at s (a stalled USB pipe in the real thing)."""
+def write_frames(pipe, size, fps, stop, sends, burst=0, burst_at=0.0, steady=None):
+    """One frame per period; `burst` frames with no pacing at burst_at s (a stalled USB pipe in the real thing).
+    steady: send that grey every time instead of the ladder (for --steady)."""
     w, h = (int(v) for v in size.lower().split("x"))
     period = 1.0 / fps
     burst_left = max(burst, 0)
@@ -62,14 +63,14 @@ def write_frames(pipe, size, fps, stop, sends, burst=0, burst_at=0.0):
         while not stop.is_set():
             if burst_left and time.perf_counter() - t_start >= burst_at:
                 for _ in range(burst_left):  # as fast as the pipe takes them, no pacing
-                    g = grey_at(now_ms())
+                    g = steady if steady is not None else grey_at(now_ms())
                     pipe.write(bytes([g, g, g, 255]) * (w * h))
                     sends.append((now_ms(), g))
                 burst_left = 0
                 n = 0
                 t_start = time.perf_counter()  # the pacing starts over after the burst
                 continue
-            g = grey_at(now_ms())
+            g = steady if steady is not None else grey_at(now_ms())
             pipe.write(bytes([g, g, g, 255]) * (w * h))  # rgb0: every pixel the same grey
             pipe.flush()
             sends.append((now_ms(), g))
@@ -192,6 +193,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--viewer", default="ffplay", choices=["ffplay", "kp_view"], help="what shows the frames")
     ap.add_argument("--kp-view", default=None, help="kp_view.exe (default: this repo's build/windows)")
+    ap.add_argument("--viewer-args", default="", help="extra arguments for kp_view, e.g. --no-vsync")
     ap.add_argument("--ffplay", default=None, help="ffplay to run (default: found, avoiding package-manager shims)")
     ap.add_argument("--size", default="720x480")
     ap.add_argument("--fps", type=int, default=60)
@@ -203,14 +205,17 @@ def main():
     ap.add_argument("--profile", default="current", choices=sorted(PROFILES), help="a named flag set to compare")
     ap.add_argument("--title", default="kepyur latency probe")
     ap.add_argument("--csv", help="write the samples (time_ms, grey, latency_ms) here")
+    ap.add_argument("--steady", type=int, default=None, metavar="GREY",
+                    help="send this grey constantly instead of the ladder, and report how often the window is NOT "
+                         "showing it: a flicker test (black flashes, torn frames) that needs no eyes")
     args = ap.parse_args()
 
     if args.viewer == "kp_view":
         exe = args.kp_view or os.path.join(ROOT, "build", "windows", "kp_view.exe")
         if not os.path.exists(exe):
             raise SystemExit(f"kp_view not found: {exe} (build it: scripts/build-windows.sh)")
-        cmd = [exe, "--size", args.size, "--title", args.title]
-        label = "kp_view"
+        cmd = [exe, "--size", args.size, "--title", args.title] + args.viewer_args.split()
+        label = "kp_view " + args.viewer_args if args.viewer_args else "kp_view"
     else:
         ffargs = args.args if args.args is not None else PROFILES[args.profile].format(size=args.size, fps=args.fps)
         cmd = build_cmd(find_ffplay(args.ffplay), ffargs, args.title)
@@ -222,7 +227,7 @@ def main():
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
     # frames first: ffplay opens its window when it has one (and in the app the adapter is still coming up)
     threading.Thread(target=write_frames,
-                     args=(proc.stdin, args.size, args.fps, stop, sends, args.burst, args.burst_at),
+                     args=(proc.stdin, args.size, args.fps, stop, sends, args.burst, args.burst_at, args.steady),
                      daemon=True).start()
 
     sampler = ScreenSampler(args.title)
@@ -243,6 +248,20 @@ def main():
         pass
     proc.kill()
     proc.wait()
+
+    if args.steady is not None:
+        # flicker test: one grey all the time, so anything that is not that grey is a flash, a black frame or a tear
+        want = args.steady
+        bad = [(t, g) for t, g in samples if abs(g - want) > 8]
+        dark = [(t, g) for t, g in samples if g < 8]
+        print(f"steady grey {want}: {len(samples)} samples in {args.seconds:g} s")
+        print(f"  not showing it: {len(bad)} ({100.0 * len(bad) / max(1, len(samples)):.2f} %), "
+              f"black-ish: {len(dark)} ({100.0 * len(dark) / max(1, len(samples)):.2f} %)")
+        if bad:
+            worst = sorted({g for _, g in bad} - {want})
+            print(f"  greys seen instead: {worst[:12]}{' ...' if len(worst) > 12 else ''}")
+            print(f"  first at {bad[0][0]} ms (grey {bad[0][1]}), last at {bad[-1][0]} ms")
+        return
 
     # each sample -> the newest frame of that grey that was sent at or before it
     by_grey = {}

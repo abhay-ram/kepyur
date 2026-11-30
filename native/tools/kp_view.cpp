@@ -6,10 +6,16 @@
 // This window keeps one frame instead: the reader overwrites the picture the moment the next one is off the pipe,
 // and the window draws whatever is there. So what is dropped when drawing cannot keep up are frames, not time.
 //
-//   kp_live --frames ... | kp_view [--size 720x480] [--title kepyur] [--topmost] [--fullscreen] [--stats]
+// It paints the way a window is meant to: composed off screen, one BitBlt in WM_PAINT, then DwmFlush, so the rest
+// of a frame's time is spent waiting for the compositor rather than drawing again over a surface it may be
+// reading. Drawing straight into the window DC (black fill, then the picture, sixty times a second) let the
+// compositor catch the surface in between and the window flashed. --no-vsync draws whenever a frame arrives.
+//
+//   kp_live --frames ... | kp_view [--size 720x480] [--title kepyur] [--topmost] [--fullscreen] [--stats] [--no-vsync]
 //
 // Esc or q closes the window (which ends the pipeline). A resize keeps the aspect ratio; f toggles fullscreen.
 #include <windows.h>
+#include <dwmapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -35,30 +41,52 @@ HWND g_hwnd = nullptr;
 std::atomic<bool> g_stop{false};
 std::atomic<uint64_t> g_in{0}, g_drawn{0};
 bool g_stats = false;
+bool g_vsync = true;  // pace the drawing to the compositor (DwmFlush); --no-vsync turns it off
 std::wstring g_title = L"kepyur";
+// The window is composed off screen and then copied in one BitBlt: drawing straight to the window DC (a black fill
+// then the picture, sixty times a second) lets the compositor take the surface in between and the window flashes
+// black - that was the flicker.
+HDC g_mem = nullptr;
+HBITMAP g_mem_bmp = nullptr;
+int g_mem_w = 0, g_mem_h = 0;
 
-// The picture, as large as fits in the client area without distortion, centred on black.
-void draw(HDC dc) {
+void drop_surface() {
+  if (g_mem_bmp) DeleteObject(g_mem_bmp);
+  if (g_mem) DeleteDC(g_mem);
+  g_mem = nullptr;
+  g_mem_bmp = nullptr;
+  g_mem_w = g_mem_h = 0;
+}
+
+// Everything into the offscreen surface, then one BitBlt: the window never shows a half-drawn picture.
+void paint(HDC wdc) {
   RECT rc{};
   GetClientRect(g_hwnd, &rc);
   const int cw = static_cast<int>(std::max<long>(1, rc.right - rc.left));
   const int ch = static_cast<int>(std::max<long>(1, rc.bottom - rc.top));
+  if (!g_mem || cw != g_mem_w || ch != g_mem_h) {
+    drop_surface();
+    g_mem = CreateCompatibleDC(wdc);
+    g_mem_bmp = CreateCompatibleBitmap(wdc, cw, ch);
+    if (!g_mem || !g_mem_bmp) {
+      drop_surface();
+      return;
+    }
+    SelectObject(g_mem, g_mem_bmp);
+    g_mem_w = cw;
+    g_mem_h = ch;
+  }
   const double s = std::min(static_cast<double>(cw) / g_w, static_cast<double>(ch) / g_h);
   const int w = std::max(1, static_cast<int>(g_w * s)), h = std::max(1, static_cast<int>(g_h * s));
-  FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+  FillRect(g_mem, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
   {
     std::lock_guard<std::mutex> l(g_m);
-    SetStretchBltMode(dc, COLORONCOLOR);
-    StretchDIBits(dc, (cw - w) / 2, (ch - h) / 2, w, h, 0, 0, g_w, g_h, g_bits, &g_bmi, DIB_RGB_COLORS, SRCCOPY);
+    SetStretchBltMode(g_mem, COLORONCOLOR);
+    StretchDIBits(g_mem, (cw - w) / 2, (ch - h) / 2, w, h, 0, 0, g_w, g_h, g_bits, &g_bmi, DIB_RGB_COLORS, SRCCOPY);
     g_drawn++;
   }
-}
-
-void draw_now() {
-  HDC dc = GetDC(g_hwnd);
-  if (!dc) return;
-  draw(dc);
-  ReleaseDC(g_hwnd, dc);
+  BitBlt(wdc, 0, 0, cw, ch, g_mem, 0, 0, SRCCOPY);
+  if (g_vsync) DwmFlush();  // the rest of the frame's time is spent waiting for the compositor, not drawing again
 }
 
 void toggle_fullscreen(HWND hwnd) {
@@ -85,12 +113,14 @@ void toggle_fullscreen(HWND hwnd) {
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
   case kFrameMsg:
-    draw_now();
+    // painting happens in WM_PAINT, where the compositor expects it: the window is invalidated, not drawn into
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
     return 0;
   case WM_PAINT: {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(hwnd, &ps);
-    draw(dc);
+    if (!IsIconic(hwnd)) paint(dc);
     EndPaint(hwnd, &ps);
     return 0;
   }
@@ -98,7 +128,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     InvalidateRect(hwnd, nullptr, FALSE);
     return 0;
   case WM_ERASEBKGND:
-    return 1;  // all painting happens in WM_PAINT / kFrameMsg: no flicker
+    return 1;  // the whole client is painted from the offscreen surface: no flicker
   case WM_KEYDOWN:
     if (wp == VK_ESCAPE || wp == 'Q') PostMessage(hwnd, WM_CLOSE, 0, 0);
     else if (wp == 'F') toggle_fullscreen(hwnd);
@@ -168,7 +198,7 @@ std::wstring widen(const std::string &s) {
 
 void usage() {
   std::fprintf(stderr,
-               "usage: kp_view [--size 720x480] [--title TEXT] [--topmost] [--fullscreen] [--stats]\n"
+               "usage: kp_view [--size 720x480] [--title TEXT] [--topmost] [--fullscreen] [--stats] [--no-vsync]\n"
                "  Shows rgb0 frames from stdin (as kp_live --frames writes them), the newest one only.\n");
 }
 
@@ -195,6 +225,8 @@ int main(int argc, char **argv) {
       fullscreen = true;
     } else if (k == "--stats") {
       g_stats = true;
+    } else if (k == "--no-vsync") {
+      g_vsync = false;
     } else if (k == "-h" || k == "--help") {
       usage();
       return 0;

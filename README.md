@@ -87,7 +87,10 @@ build\windows\kp_live.exe --scan --frames | build\windows\kp_view.exe --size 720
 ffplay: it keeps one frame on screen and drops the rest, so what you see is the newest frame off the pipe.
 `scripts/measure-latency.py` writes time-coded frames into a viewer and reads the window back off the screen,
 which measures it: **~11 ms** behind the pipe for `kp_view` (p95 18 ms), against **~250 ms** for ffplay at
-720x480. ffplay queues up to 15 MB of packets and 15 MB of decoded frames before it shows anything, and no flag
+720x480. The same tool takes `--steady 128` for a flicker test that needs no eyes: it sends one grey and counts
+the samples where the window shows anything else (0.00 % for `kp_view`, which composes each frame off screen and
+copies it into the window in one BitBlt inside WM_PAINT, then waits for the compositor; drawing straight into the
+window — a black fill and the picture sixty times a second — let the compositor catch it in between and flash). ffplay queues up to 15 MB of packets and 15 MB of decoded frames before it shows anything, and no flag
 takes that away (`-fflags nobuffer`, `-sync video`, `-avioflags direct` and `-framedrop` all measured the same);
 the delay follows the frame size (343 ms at 320x240, 102 ms at 1440x960), and a stalled pipe does not make
 `kp_view` any later where it would leave ffplay behind for good. `KP_VIEWER=ffplay` asks for ffplay instead;
