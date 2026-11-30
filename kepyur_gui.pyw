@@ -8,6 +8,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = os.path.join(HERE, "build", "windows", "kp_live.exe")
 LOG = os.path.join(HERE, "build", "windows", "kp_live.log")
 ICON = os.path.join(HERE, "kepyur.ico")  # scripts/make-icon.py; the shortcut sets it too
+VIEWER = os.path.join(HERE, "build", "windows", "kp_view.exe")  # the low-latency window (native/tools/kp_view.cpp)
+
+
+def viewer_cmd(w, h, title):
+    """Where kp_live's frames are shown. kp_view keeps one frame on screen: measured ~11 ms behind the pipe
+    against ffplay's ~250 ms at 720x480 (ffplay queues up to 15 MB of packets and 15 MB of frames and no flag
+    takes that away). KP_VIEWER=ffplay asks for ffplay, for its keys and codecs."""
+    if os.path.exists(VIEWER) and os.environ.get("KP_VIEWER", "kp_view") != "ffplay":
+        return [VIEWER, "--size", f"{w}x{h}", "--title", title]
+    return ["ffplay", "-hide_banner", "-loglevel", "error", "-window_title", title, "-f", "rawvideo",
+            "-pixel_format", "rgb0", "-video_size", f"{w}x{h}", "-framerate", "60", "-fflags", "nobuffer",
+            "-flags", "low_delay", "-i", "-"]
 SLAM_DIR = os.path.join(os.path.dirname(HERE), "slam")  # DPVO + Rerun live view (slam/live_slam.py)
 SLAM_PY = os.path.join(SLAM_DIR, ".venv", "Scripts", "python.exe")
 BANDS = {
@@ -210,14 +222,12 @@ class App:
         try:
             self.kp = subprocess.Popen(args, cwd=os.path.dirname(EXE), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        creationflags=nowin)
-            self.ff = subprocess.Popen(["ffplay", "-hide_banner", "-loglevel", "error", "-window_title", "kepyur",
-                                        "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", "720x480",
-                                        "-framerate", "60", "-fflags", "nobuffer", "-flags", "low_delay", "-i", "-"],
-                                       stdin=self.kp.stdout, creationflags=nowin)
-        except FileNotFoundError:
+            self.ff = subprocess.Popen(viewer_cmd(720, 480, "kepyur"), stdin=self.kp.stdout, creationflags=nowin)
+        except FileNotFoundError as e:
             self.stop()
-            return self.msg.config(text="ffplay not found on PATH (install FFmpeg).", fg=BAD)
-        self.kp.stdout.close()  # ffplay owns the pipe now
+            return self.msg.config(text=f"{e.filename} not found: build the tools, or install FFmpeg for the "
+                                        f"fallback viewer (KP_VIEWER=ffplay).", fg=BAD)
+        self.kp.stdout.close()  # the viewer owns the pipe now
         threading.Thread(target=self.read_status, args=(self.kp,), daemon=True).start()
         self.b_stop.config(state="normal")
         self.msg.config(text=("Scanning… then watching the strongest signal." if mode == "scan"

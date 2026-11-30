@@ -78,10 +78,22 @@ the status) instead of restarting, and posts 2048 transfers. Expect a restart ev
 corrupts binary pipes):
 
 ```bat
-scripts\kp-live.cmd --scan           :: scan, watch the strongest pilot (ffplay window; log: build\windows\kp_live.log)
+scripts\kp-live.cmd --scan           :: scan, watch the strongest pilot (kp_view window; log: build\windows\kp_live.log)
 scripts\kp-live.cmd --watch 5848     :: straight to one frequency (MHz)
-build\windows\kp_live.exe --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
+build\windows\kp_live.exe --scan --frames | build\windows\kp_view.exe --size 720x480
 ```
+
+**Latency.** The picture goes to `kp_view` (`native/tools/kp_view.cpp`, built with the other tools), not to
+ffplay: it keeps one frame on screen and drops the rest, so what you see is the newest frame off the pipe.
+`scripts/measure-latency.py` writes time-coded frames into a viewer and reads the window back off the screen,
+which measures it: **~11 ms** behind the pipe for `kp_view` (p95 18 ms), against **~250 ms** for ffplay at
+720x480. ffplay queues up to 15 MB of packets and 15 MB of decoded frames before it shows anything, and no flag
+takes that away (`-fflags nobuffer`, `-sync video`, `-avioflags direct` and `-framedrop` all measured the same);
+the delay follows the frame size (343 ms at 320x240, 102 ms at 1440x960), and a stalled pipe does not make
+`kp_view` any later where it would leave ffplay behind for good. `KP_VIEWER=ffplay` asks for ffplay instead;
+`kp_view` has no ffplay keys: Esc or q closes it, f toggles fullscreen, `--topmost` keeps it above other windows.
+What remains in front of the decoder is not measured yet: the camera's own delay, the 16.7 ms of one NTSC field
+held by the frame, and the demod/decode of the bank in hand (~1-3 ms).
 
 **Launching.** `scripts\make-shortcut.ps1` puts a **kepyur** shortcut on the Desktop and in the Start Menu: the
 launcher window (`kepyur_gui.pyw`) with its own icon and no console, opening idle — pick a channel or press Scan,
