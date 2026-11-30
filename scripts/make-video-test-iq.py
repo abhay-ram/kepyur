@@ -100,8 +100,9 @@ def main():
             iq[1::2] = np.round(args.amplitude * np.sin(ph) * 16).astype(np.int16)
             f.write(iq.tobytes())
             total += video.size
+    fps = 1.0 / (LINES_PER_FIELD * T_US * 1e-6)
     print(f"{args.out}: {total} samples, {total / FS:.3f} s, {os.path.getsize(args.out) / 1e6:.0f} MB, "
-          f"{args.fields} fields ({args.fields / (LINES_PER_FIELD * T_US * 1e-6):.2f} a second)")
+          f"{args.fields} fields ({fps:.2f} fields a second)")
 
 
 if __name__ == "__main__":
