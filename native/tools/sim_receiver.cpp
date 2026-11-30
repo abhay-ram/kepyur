@@ -1,6 +1,12 @@
 // A stand-in for wsdr::Receiver that plays a recording back as a live, tunable 8812BU (kp_sim only).
 // The recording's VTX stays at its real frequency: tuning elsewhere moves it in the band, and a step far
-// from it shows only noise. Bank pacing is real time. Env: KP_SIM_FILE (.cs16, 40 MS/s, centre 5770 MHz).
+// from it shows only noise. Bank pacing is real time. Env: KP_SIM_FILE (.cs16, 40 MS/s, centre 5770 MHz),
+// KP_SIM_GAIN_DB (the gain the recording was made at, 15 dB by default).
+// The samples follow the gain the radio asks for, as the adapter's do: turned up from the recording's gain they
+// are louder, and past the 12-bit limit they are cut off there. So a recording made at the least gain (0 dB) of a
+// signal with little room clips at 15 dB, and a change of gain changes the stream's size: the auto gain
+// (radio/gain_control.h) can be seen picking, without an adapter.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -11,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "gain_control.h"
 #include "receiver.h"
 #include "stream88xx.h"
 
@@ -33,6 +40,7 @@ struct Sim {
   std::vector<int16_t> rec;  // I,Q (value << 4)
   size_t pos = 0;
   double rec_centre = 5770e6;
+  double rec_gain_db = kp::GainControl::kHigh;  // the gain the recording was made at (KP_SIM_GAIN_DB)
 };
 Sim *g_sim = nullptr;
 }  // namespace
@@ -58,6 +66,10 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
   g_sim->rec.resize(bytes / 2);
   if (std::fread(g_sim->rec.data(), 2, g_sim->rec.size(), fp) != g_sim->rec.size()) throw std::runtime_error("short read");
   std::fclose(fp);
+  if (const char *g = std::getenv("KP_SIM_GAIN_DB")) {
+    g_sim->rec_gain_db = std::atof(g);
+    std::fprintf(stderr, "sim: recording at %.0f dB (KP_SIM_GAIN_DB)\n", g_sim->rec_gain_db);
+  }
   _set = initial;
   _caps = {};
   _caps.pid = pid;
@@ -88,8 +100,11 @@ void Receiver::stop() {
 
 void Receiver::set(const RxSettings &s) {
   std::lock_guard<std::mutex> l(_m);
+  // as the adapter: the gain alone is not worth a restart (the recording plays back at any gain)
+  const bool gain_only = s.freq == _set.freq && s.rate_sel == _set.rate_sel && s.agc == _set.agc &&
+                         s.gain_db != _set.gain_db;
   _set = s;
-  _restart = true;
+  if (!gain_only) _restart = true;
 }
 
 RxSettings Receiver::settings() const {
@@ -143,6 +158,13 @@ void Receiver::worker() {
     const int dec = static_cast<int>(std::lround(40e6 / m.fs));
     const double move = g_sim->rec_centre - m.centre_hz;
     const bool visible = std::fabs(move) < 30e6;
+    // the gain in use (a change of gain alone does not restart the stream, as on the adapter)
+    double gain_db;
+    {
+      std::lock_guard<std::mutex> l(_m);
+      gain_db = _set.gain_db;
+    }
+    const float gain_scale = static_cast<float>(std::pow(10.0, (gain_db - g_sim->rec_gain_db) / 20));
     const std::complex<float> rot(static_cast<float>(std::cos(2 * M_PI * move / 40e6)),
                                   static_cast<float>(std::sin(2 * M_PI * move / 40e6)));
     std::complex<float> lo(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
@@ -159,8 +181,11 @@ void Receiver::worker() {
         }
         lo *= rot;
       }
-      re = re / dec + 3 * nd(rng);  // a little noise so empty steps have a floor
-      im = im / dec + 3 * nd(rng);
+      re = re / dec * gain_scale + 3 * nd(rng);  // a little noise so empty steps have a floor
+      im = im / dec * gain_scale + 3 * nd(rng);
+      // the LA's 12-bit limit, where a stream too loud for the gain in use is cut off
+      re = std::max(-2047.f, std::min(2047.f, re));
+      im = std::max(-2047.f, std::min(2047.f, im));
       const uint64_t li = static_cast<uint64_t>(static_cast<int>(std::lround(re)) & 0xFFF);
       const uint64_t lq = static_cast<uint64_t>(static_cast<int>(std::lround(im)) & 0xFFF);
       const uint64_t w = li | (lq << 12);

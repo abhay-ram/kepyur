@@ -115,7 +115,7 @@ class MainActivity : Activity() {
         if (i.hasExtra("gain")) {
             val g = i.getFloatExtra("gain", -1f).toDouble()
             Native.setGain(g)
-            Native.log("debug: gain ${if (g < 0) "AGC" else "$g dB"}")
+            Native.log("debug: gain ${if (g < 0) "auto" else "$g dB"}")
             if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz)
         }
         if (i.hasExtra("comb")) {

@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "gain_control.h"
 #include "spectrum.h"
 #include "video.h"
 
@@ -55,8 +56,15 @@ public:
   // Debug: the rate watch uses (1 = 40 MS/s, the default; 2 = 20 MS/s); takes effect on the next watch().
   // Also clears a 20 MS/s fallback.
   void set_watch_rate(int rate_sel);
-  // Debug: gain for the next tune: < 0 = the chip's AGC, else fixed gain in dB (CCA off, IGI pinned).
+  // Debug: gain for the next tune: < 0 = chosen by the radio (gain_control.h: 15 dB, the gain the chip idles at,
+  // and 0 dB while the watched stream is clipped, the change written to the chip while the stream runs, no
+  // restart), else fixed gain in dB (CCA off, IGI pinned). The chip's own AGC is never used but for the debug
+  // switch (set_app_gain(false)).
   void set_gain(double db);
+  // Debug (KP_APP_GAIN=0 in kp_live): off, a gain left to the radio goes to the chip's own AGC instead, as it was
+  // before there was this: its gain steps, and the black streaks they draw on FM video (gain_control.h). Takes
+  // effect at the next tune.
+  void set_app_gain(bool on);
   // NTSC chroma comb (DecoderOpts::comb), taken at the next watch(): fewer rainbows on fine detail and OSD
   // text, ~15 % more decode CPU. Off by default. Android: Native.setComb (the "comb" debug extra).
   void set_comb(bool on);
@@ -77,8 +85,9 @@ private:
   void dsp_loop();
   void decode_loop();
   void on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, double fs, double centre, double shift);
-  void tune(double hz, int rate_sel);
+  void tune(double hz, int rate_sel, bool watching);
   void handle_watch(Bank &b);
+  void watch_gain();
   bool watch_fault(double hz);
   void measure_snr(const std::vector<cf> &iq, double fs);
   void record_bank(const Bank &b);
@@ -96,7 +105,9 @@ private:
   int _req_rate = 1;
   int _watch_rate = 1;
   bool _fallback = false;  // 40 MS/s kept faulting during a watch: watch at 20 MS/s until open() / set_watch_rate()
-  double _gain_db = -1;
+  // The gain: whose it is (set_gain(), set_app_gain()), and the radio's pick for the carrier being watched
+  // (gain_control.h). Its setters and what the status reads of it are for any thread, the rest is the DSP thread's.
+  GainControl _gain;
   bool _comb = false;
   bool _watch_comb = false;  // _comb as of the current watch (DSP thread only)
   // recording (DSP thread writes; the request is under _m)

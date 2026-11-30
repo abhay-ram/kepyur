@@ -83,6 +83,22 @@ scripts\kp-live.cmd --watch 5848     :: straight to one frequency (MHz)
 build\windows\kp_live.exe --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
 ```
 
+**Launching.** `scripts\make-shortcut.ps1` puts a **kepyur** shortcut on the Desktop and in the Start Menu: the
+launcher window (`kepyur_gui.pyw`) with its own icon and no console, opening idle — pick a channel or press Scan,
+then Watch. It needs a Python 3 with tkinter (`pyw.exe`, or pass `-Python <pythonw.exe>`); `scripts\make-icon.py`
+rebuilds `kepyur.ico` from the Android icon art. `kepyur.bat` (channel, gain) and `scripts\kp-live.cmd` still
+start the video directly.
+
+**Gain.** The chip's own gain control is made for Wi-Fi frames and steps thousands of times a second on an
+FM video signal, which draws black streaks and noise in the picture; at close range it keeps the gain too
+high and the clipped stream shows white sparkles on edges. So it is off, and `--gain` picks the gain
+instead: `auto` (the default) is 15 dB, the gain the chip idles at, and 0 dB while the watched stream is
+clipped, back up under half a second after there is room (`native/radio/gain_control.h`, ported from
+Auburn/fpvDROID). `--gain 10` holds one fixed value. Either way a change is written to the chip while the
+stream runs, so no picture is lost (wifi-sdr `StreamCfg::live_igi`); the status JSON has `gain_db` and
+`gain_auto`, and the 5-second status line the gain and the stream's size in counts rms. `KP_APP_GAIN=0`
+(debug) hands `auto` back to the chip's AGC for comparison.
+
 ## On the phone
 
 The adapter takes the USB-C port, so adb runs over Wi-Fi (Developer options → Wireless debugging):

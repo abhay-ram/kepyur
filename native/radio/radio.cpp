@@ -85,7 +85,8 @@ void Radio::open(int fd) {
   s.freq = 5769e6;
   s.rate_sel = 1;  // 40 MS/s
   s.wide = true;
-  s.agc = true;
+  s.agc = false;  // never the chip's own gain control (gain_control.h)
+  s.gain_db = GainControl::kHigh;
 #ifdef _WIN32
   // Windows' USB stack stalls the bulk-IN pipe now and then for 0.1-0.7 ms (DPC latency): a 40 MS/s bank
   // then ships past its deadline. Keep it (a few damaged samples) rather than restart the stream (~120 ms).
@@ -177,16 +178,14 @@ void Radio::on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, doub
   _qcv.notify_one();
 }
 
-void Radio::tune(double hz, int rate_sel) {
+void Radio::tune(double hz, int rate_sel, bool watching) {
   wsdr::RxSettings s = _rx->settings();
   s.freq = hz;
   s.rate_sel = rate_sel;
   s.wide = true;
-  {
-    std::lock_guard<std::mutex> l(_m);
-    s.agc = _gain_db < 0;
-    if (_gain_db >= 0) s.gain_db = _gain_db;
-  }
+  const GainControl::Setting gain = _gain.for_tune(watching);  // by hand, or the radio's pick (gain_control.h)
+  s.agc = gain.chip;
+  s.gain_db = gain.db;
   _rx->set(s);
   std::lock_guard<std::mutex> l(_m);
   _req_hz = hz;
@@ -227,10 +226,9 @@ void Radio::set_watch_rate(int rate_sel) {
   _fallback = false;
 }
 
-void Radio::set_gain(double db) {
-  std::lock_guard<std::mutex> l(_m);
-  _gain_db = db;
-}
+void Radio::set_gain(double db) { _gain.set_by_hand(db); }
+
+void Radio::set_app_gain(bool on) { _gain.set_enabled(on); }
 
 void Radio::set_comb(bool on) {
   std::lock_guard<std::mutex> l(_m);
@@ -313,14 +311,15 @@ void Radio::dsp_loop() {
           std::lock_guard<std::mutex> l(_m);
           _snr_db = -1;
         }
-        tune(hz, rate);
+        _gain.watch_started(hz);  // another carrier: the radio's pick starts over at kHigh
+        tune(hz, rate, true);
       } else if (mode == Mode::Scan) {
         _plan = scan_plan();
         _step = 0;
         _cap.clear();
         _settle = -1;
         KP_LOGI("radio: scan, %zu steps", _plan.size());
-        tune(_plan[0], 1);
+        tune(_plan[0], 1, false);
       } else if (mode == Mode::Test) {
         int rate;
         {
@@ -333,7 +332,7 @@ void Radio::dsp_loop() {
         _test_t0_ms = 0;
         _test_fs = wsdr::Receiver::rate_of(rate);
         KP_LOGI("radio: stream test at %.1f MS/s", _test_fs / 1e6);
-        tune(5769e6, rate);
+        tune(5769e6, rate, false);
       }
     }
     switch (mode) {
@@ -354,8 +353,10 @@ void Radio::dsp_loop() {
       _busy_s = 0;
       _load_t0_ms = t;
       if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
-        KP_LOGI("status: watch %.1f MHz, cpu demod %.0f%% decode %.0f%%, dropped usb %llu decode %llu, restarts %llu, late %llu damaged %llu, "
-                "%s %s lock %.2f fps %.0f, acq %llu lost %llu rephase %llu", _watch_hz / 1e6, _load * 100, _dload * 100,
+        KP_LOGI("status: watch %.1f MHz, gain %.0f dB (changed %u times), stream %.0f counts, cpu demod %.0f%% "
+                "decode %.0f%%, dropped usb %llu decode %llu, restarts %llu, late %llu damaged %llu, %s %s lock "
+                "%.2f fps %.0f, acq %llu lost %llu rephase %llu", _watch_hz / 1e6, _gain.asked_db(),
+                _rx ? _rx->status().live_gains : 0, _gain.size(), _load * 100, _dload * 100,
                 (unsigned long long)_dropped.load(), (unsigned long long)_ddropped.load(),
                 (unsigned long long)(_rx ? _rx->status().restarts : 0),
                 (unsigned long long)(_rx ? _rx->status().late_banks : 0),
@@ -384,8 +385,21 @@ bool Radio::watch_fault(double hz) {
   _watch_faults.clear();
   _fe.reset();
   _fe_gen = ~0u;
-  tune(hz, 2);
+  tune(hz, 2, true);
   return true;
+}
+
+// The watched stream read for clipping (gain_control.h). A change of the radio's pick goes to the receiver as the
+// gain alone, which it writes to the chip while the stream runs (wifi-sdr StreamCfg::live_igi): nothing restarts
+// and no samples are lost, at most the line the change falls in shows one step's offset.
+void Radio::watch_gain() {
+  const int64_t t = now_ms();
+  if (!_gain.watch(_iq.data(), _iq.size(), t)) return;
+  wsdr::RxSettings s = _rx->settings();
+  s.gain_db = _gain.for_tune(true).db;
+  KP_LOGI("radio: gain to %.0f dB: the stream %s (shape %+.3f off round, size %.0f counts)", s.gain_db,
+          s.gain_db < GainControl::kHigh ? "is clipped" : "has room again", _gain.shape(), _gain.size());
+  _rx->set(s);
 }
 
 void Radio::measure_snr(const std::vector<cf> &iq, double fs) {
@@ -430,6 +444,7 @@ void Radio::handle_watch(Bank &b) {
   }
   _fe_gen = b.gen;
   unpack(b, _iq);
+  watch_gain();
   measure_snr(_iq, b.fs);
   record_bank(b);
   std::vector<float> d;
@@ -493,7 +508,8 @@ void Radio::record_bank(const Bank &b) {
     _rec = nullptr;
     if (FILE *j = std::fopen((_rec_prefix + ".json").c_str(), "w")) {
       std::fprintf(j, "{\"format\":\"cs16\",\"sample_rate\":%.0f,\"centre_hz\":%.0f,\"shift_hz\":%.0f,\"samples\":%llu,"
-                   "\"source\":\"kepyur watch\"}\n", _rec_fs, _rec_centre, _rec_shift, (unsigned long long)_rec_samples);
+                   "\"source\":\"kepyur watch\",\"gain_db\":%.0f}\n", _rec_fs, _rec_centre, _rec_shift,
+                   (unsigned long long)_rec_samples, _gain.asked_db());
       std::fclose(j);
     }
     KP_LOGI("record: done, %llu samples -> %s.cs16", (unsigned long long)_rec_samples, _rec_prefix.c_str());
@@ -590,7 +606,7 @@ void Radio::scan_step_done() {
   // start the next retune now; the chip settles while this step is analysed
   _step++;
   if (_step < _plan.size()) {
-    tune(_plan[_step], 1);
+    tune(_plan[_step], 1, false);
     _settle = -1;
   }
   std::vector<cf> x(_humps.empty() ? 0 : _cap.size());
@@ -710,7 +726,12 @@ std::string Radio::status_json() {
     << ",\"dropped\":" << _dropped.load() << ",\"decode_dropped\":" << _ddropped.load()
     << ",\"restarts\":" << rs.restarts << ",\"late_banks\":" << rs.late_banks << ",\"damaged_banks\":" << rs.damaged_banks << ",\"dsp_load\":" << _load << ",\"decode_load\":" << _dload
     << ",\"watch_msps\":" << (_mode == Mode::Watch ? wsdr::Receiver::rate_of(_req_rate) / 1e6 : 0)
-    << ",\"fallback\":" << (_fallback ? "true" : "false");
+    << ",\"fallback\":" << (_fallback ? "true" : "false")
+    // The gain in use (db, as the receiver was last given it) and whether the radio picks it (gain_control.h);
+    // gain_changes: how many of those changes the chip took while streaming (no restart, no lost samples);
+    // stream_size: the watched stream's size in counts rms, the reading the pick is made from.
+    << ",\"gain_db\":" << _gain.asked_db() << ",\"gain_auto\":" << (_gain.automatic() ? "true" : "false")
+    << ",\"gain_changes\":" << rs.live_gains << ",\"stream_size\":" << _gain.size();
   if (_mode == Mode::Watch && _snr_db >= 0) o << ",\"snr_db\":" << _snr_db;
   if (_mode == Mode::Scan) o << ",\"scan_step\":" << _step << ",\"scan_steps\":" << _plan.size();
   o << ",\"video\":{\"locked\":" << (!_vstats.acquiring && _vstats.lock_recent > 0.5f ? "true" : "false")

@@ -2,8 +2,11 @@
 //   kp_live --scan [--frames]               scan, then watch the strongest pilot
 //   kp_live --watch 5769 [--frames]         watch one frequency (MHz)
 //   ... --comb                             NTSC chroma comb (fewer rainbows on fine detail and OSD text)
+//   ... --gain auto | DB                   auto (the default: 15 dB, 0 dB while the stream clips, gain_control.h)
+//                                          or one fixed gain in dB (0..~49), written while streaming either way
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
+// Env: KP_APP_GAIN=0 (debug) hands --gain auto back to the chip's own AGC, to see its steps beside this one's.
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -62,17 +65,23 @@ int main(int argc, char **argv) {
   int rate = 1;
   int watch_rate = 1;  // 40 MS/s (--watch-rate 2: 20 MS/s)
   bool frames = false, usb3 = true, comb = false;
+  double gain = -1;  // < 0: the radio picks it (gain_control.h); else fixed in dB. The chip's own AGC is never on.
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
     if (k == "--scan") mode = "scan";
     else if (k == "--watch" && i + 1 < argc) { mode = "watch"; mhz = std::atof(argv[++i]); }
     else if (k == "--test" && i + 2 < argc) { mode = "test"; rate = std::atoi(argv[++i]); secs = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
-    else if (k == "--comb") comb = true;  // NTSC chroma comb: fewer rainbows on fine detail and OSD text
+    else if (k == "--comb") comb = true;
+    // --gain auto (the default) or a fixed gain in dB (0..~49), AGC off either way
+    else if (k == "--gain" && i + 1 < argc) {
+      const std::string g = argv[++i];
+      gain = g == "auto" || g == "app" ? -1 : std::atof(g.c_str());
+    }
     else if (k == "--no-usb3") usb3 = false;
     else if (k == "--watch-rate" && i + 1 < argc) watch_rate = std::atoi(argv[++i]);
     else if (k == "-v") set_log_debug(true);
-    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS] [--frames] [--comb] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS] [--frames] [--comb] [--gain auto|DB] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
@@ -97,6 +106,8 @@ int main(int argc, char **argv) {
   }
   radio.set_watch_rate(watch_rate);
   radio.set_comb(comb);
+  radio.set_gain(gain);
+  if (const char *e = std::getenv("KP_APP_GAIN")) radio.set_app_gain(*e != '0');  // debug: the chip's own AGC
   if (mode == "scan") radio.scan();
   else if (mode == "watch") radio.watch(mhz * 1e6);
   else radio.stream_test(rate, secs);

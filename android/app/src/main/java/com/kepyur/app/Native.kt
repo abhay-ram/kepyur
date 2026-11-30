@@ -18,7 +18,8 @@ object Native {
     @JvmStatic external fun streamTest(rateSel: Int, seconds: Double)
     /** Debug: the rate watch uses (2 = 20 MS/s, 1 = 40 MS/s), from the next watch on. */
     @JvmStatic external fun setWatchRate(rateSel: Int)
-    /** Debug: gain from the next tune on: < 0 = the chip's AGC, else fixed gain (dB). */
+    /** Debug: gain from the next tune on: < 0 = picked by the radio (15 dB, 0 dB while the stream clips), else fixed
+     *  gain (dB). The chip's own AGC is never used: it steps on FM video and at close range it clips (gain_control.h). */
     @JvmStatic external fun setGain(db: Double)
     /** NTSC chroma comb (fewer rainbows on OSD text, ~15 % more decode CPU), from the next watch on. */
     @JvmStatic external fun setComb(on: Boolean)
