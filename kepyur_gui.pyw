@@ -135,7 +135,8 @@ class App:
         st.grid(row=6, column=0, columnspan=2, sticky="we", pady=(12, 0))
         self.vals = {}
         for i, (k, label) in enumerate([("freq", "Frequency"), ("video", "Video"), ("snr", "SNR"), ("gain", "Gain"),
-                                        ("fps", "FPS"), ("load", "CPU (dsp / decode)"), ("usb", "USB / restarts")]):
+                                        ("age", "Picture age"), ("fps", "FPS"), ("load", "CPU (dsp / decode)"),
+                                        ("usb", "USB / restarts")]):
             tk.Label(st, text=label, bg=PANEL, fg=DIM, anchor="w", width=17).grid(row=i, column=0, sticky="w")
             v = tk.Label(st, text="–", bg=PANEL, fg=FG, anchor="w", width=24, font=("Consolas", 10))
             v.grid(row=i, column=1, sticky="w")
@@ -277,6 +278,11 @@ class App:
             size = s.get("stream_size")
             self.vals["gain"].config(text=f"{'auto' if s.get('gain_auto') else 'fixed'} {g:.0f} dB" +
                                           (f"  stream {size:.0f}" if isinstance(size, (int, float)) else ""))
+        # what the radio and the decoder add to the picture's age (the window adds ~11 ms on top; the field 16.7)
+        age = s.get("frame_age_ms")
+        if isinstance(age, (int, float)):
+            q = s.get("usb_queue", 0) + s.get("decode_queue", 0)
+            self.vals["age"].config(text=f"{age} ms" + (f"  queued {q}" if q else ""), fg=FG if age <= 5 else BAD)
         self.vals["fps"].config(text=f"{v.get('fps', s.get('fps', 0)):.1f}" if isinstance(v.get('fps', s.get('fps')), (int, float)) else "–")
         self.vals["load"].config(text=f"{s.get('dsp_load', 0) * 100:.0f}% / {s.get('decode_load', 0) * 100:.0f}%")
         self.vals["usb"].config(text=f"USB {'3' if s.get('usb3') else '2'} / {s.get('restarts', 0)}",
