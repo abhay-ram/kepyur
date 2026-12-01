@@ -55,6 +55,7 @@ HANDLE g_wake = nullptr;      // new rows, a resize, or the end
 HWND g_hwnd = nullptr;
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_resize{false};
+std::atomic<bool> g_redraw{true};  // WM_PAINT: draw again even with no new rows
 bool g_stats = false, g_vsync = false, g_slices = false, g_gdi = false;
 std::wstring g_title = L"kepyur";
 double g_qpf = 1;  // QueryPerformanceFrequency, ticks a ms
@@ -218,13 +219,16 @@ void render_loop() {
   int64_t pending_present[64] = {};  // qpc at each present, by present count
   UINT last_stat = 0;
   while (!g_stop) {
-    WaitForSingleObject(g_wake, 100);
+    // Only new rows, a resize or a repaint wake it: with no video coming in, nothing is drawn
+    WaitForSingleObject(g_wake, INFINITE);
     if (g_stop) break;
+    bool draw = g_redraw.exchange(false);
     if (g_resize.exchange(false)) {
       g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
       release(g_rtv);
       g_sc->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, g_sc_flags);
       make_rtv();
+      draw = true;
     }
     int64_t t_in = 0;
     {
@@ -238,10 +242,11 @@ void render_loop() {
         const D3D11_BOX box{0, static_cast<UINT>(g_d0), 0, static_cast<UINT>(g_w), static_cast<UINT>(g_d1), 1};
         g_ctx->UpdateSubresource(g_tex, 0, &box, g_pic.data() + static_cast<size_t>(g_d0) * g_w * 4, g_w * 4, 0);
         t_in = g_oldest_in;
+        draw = true;
       }
       g_d0 = g_d1 = 0;
     }
-    if (!g_rtv || !g_tex) continue;
+    if (!draw || !g_rtv || !g_tex) continue;
     DXGI_SWAP_CHAIN_DESC1 sd{};
     g_sc->GetDesc1(&sd);
     const int cw = std::max<int>(1, sd.Width), ch = std::max<int>(1, sd.Height);
@@ -383,7 +388,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     HDC dc = BeginPaint(hwnd, &ps);
     if (g_gdi && !IsIconic(hwnd)) paint_gdi(dc);
     EndPaint(hwnd, &ps);
-    if (!g_gdi) SetEvent(g_wake);  // redraw (an expose, a resize) on the render thread
+    if (!g_gdi) g_redraw = true, SetEvent(g_wake);  // redraw (an expose, a resize) on the render thread
     return 0;
   }
   case WM_SIZE:
