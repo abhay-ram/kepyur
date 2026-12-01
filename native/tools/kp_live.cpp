@@ -8,6 +8,9 @@
 //   ... --antennas 1|2|best                the adapter's two antennas: 1 = antenna A (default), 2 = combined,
 //                                          best = the cleaner one at a time (also --diversity one|combine|best)
 //   ... --record SECONDS PREFIX             save the first SECONDS of the watch as PREFIX.cs16 + .json
+//   ... --frames --slices N                 each field in N parts as it is drawn, each with a header (kp_slice.h):
+//                                           for kp_view --slices (lower latency: the picture's top need not
+//                                           wait for its bottom). Not rawvideo: ffplay cannot read it.
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
 //   kp_live --ctl --frames                  open the adapter and then take commands on stdin, one per line:
@@ -16,6 +19,7 @@
 //                                           This is what the launcher uses: the bring-up costs ~5 s, so it happens
 //                                           once at launch and a watch after that is a tune.
 // Env: KP_APP_GAIN=0 or KP_CHIP_GAIN=1 (debug) hands --gain auto back to the chip's own AGC, to see its steps.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -31,6 +35,7 @@
 #include "radio.h"
 #include "receiver.h"
 #include "usbmode.h"
+#include "kp_slice.h"
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -76,6 +81,7 @@ int main(int argc, char **argv) {
   double mhz = 5769, secs = 60;
   int rate = 1;
   int watch_rate = 1;  // 40 MS/s (--watch-rate 2: 20 MS/s)
+  int slices = 0;      // --slices N: parts with headers (kp_slice.h)
   bool frames = false, usb3 = true, comb = false, ctl = false;
   double gain = Radio::kGainAuto;  // auto: the radio picks it (analog_gain.h); else fixed in dB; < 0 the chip's AGC
   Diversity diversity = Diversity::One;
@@ -93,6 +99,7 @@ int main(int argc, char **argv) {
     else if (k == "--watch" && i + 1 < argc) { mode = "watch"; mhz = std::atof(argv[++i]); }
     else if (k == "--test" && i + 2 < argc) { mode = "test"; rate = std::atoi(argv[++i]); secs = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
+    else if (k == "--slices" && i + 1 < argc) slices = std::max(1, std::atoi(argv[++i]));
     else if (k == "--comb") comb = true;
     else if (k == "--ctl") ctl = true;
     // --gain auto (the default) or a fixed gain in dB (0..~49), AGC off either way
@@ -102,7 +109,7 @@ int main(int argc, char **argv) {
     else if (k == "--no-usb3") usb3 = false;
     else if (k == "--watch-rate" && i + 1 < argc) watch_rate = std::atoi(argv[++i]);
     else if (k == "-v") set_log_debug(true);
-    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--frames] [--comb] [--gain auto|DB|chip] [--antennas 1|2|best] [--record SECONDS PREFIX] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--frames [--slices N]] [--comb] [--gain auto|DB|chip] [--antennas 1|2|best] [--record SECONDS PREFIX] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
@@ -115,9 +122,26 @@ int main(int argc, char **argv) {
   int64_t first_frame_ms = -1;
   int64_t open_done_ms = 0;
   Radio radio([&](const Frame &f) {
+    if (frames && !g_stop && !slices && !f.last) return;  // (only a sliced decoder sends parts)
     if (frames && !g_stop) {
-      const size_t n = static_cast<size_t>(f.width) * f.height * 4;
-      if (std::fwrite(f.data, 1, n, stdout) != n || std::fflush(stdout) != 0) {
+      const size_t rowb = static_cast<size_t>(f.width) * 4;
+      const int row0 = f.rows > 0 ? f.row0 : 0, rows = f.rows > 0 ? f.rows : f.height;
+      const size_t n = rowb * rows;
+      bool ok = true;
+      if (slices) {
+        SliceHeader h;
+        h.width = static_cast<uint16_t>(f.width), h.height = static_cast<uint16_t>(f.height);
+        h.row0 = static_cast<uint16_t>(row0), h.rows = static_cast<uint16_t>(rows);
+        h.flags = f.last ? 1 : 0;
+        h.age_ms = f.age_ms;
+#ifdef _WIN32
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        h.sent = q.QuadPart;
+#endif
+        ok = std::fwrite(&h, sizeof h, 1, stdout) == 1;
+      }
+      if (!ok || std::fwrite(f.data + rowb * row0, 1, n, stdout) != n || std::fflush(stdout) != 0) {
         g_stop = true;  // the viewer went away: end, as before (a --ctl session keeps its adapter, see below)
       }
       if (first_frame_ms < 0) {
@@ -137,6 +161,7 @@ int main(int argc, char **argv) {
   }
   radio.set_watch_rate(watch_rate);
   radio.set_comb(comb);
+  radio.set_slices(slices);
   if (const char *e = std::getenv("KP_APP_GAIN"); e && *e == '0' && gain >= Radio::kGainAuto) gain = -1;  // debug
   radio.set_gain(gain);
   radio.set_diversity(diversity);

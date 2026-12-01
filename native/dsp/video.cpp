@@ -317,6 +317,7 @@ private:
   int cur_field = -1;
   int64_t field_line0 = 0;
   bool field_emitted = false;  // the field being drawn has had its frame out (emit_field)
+  int64_t slice_from = 0;      // o.slices: the field's first line not sent yet
   uint64_t frames_out = 0, fields_seen = 0;
   std::vector<uint32_t> hist;
   double hlo = -8, hhi = 8;
@@ -393,6 +394,7 @@ private:
     cur_field = -1;
     haveA = haveB = false;
     field_emitted = false;
+    slice_from = 0;
     recent_n = recent_locked = recent_pos = 0;
     line_start = -1;
     gated_lines = 0;
@@ -606,6 +608,7 @@ private:
     const bool col = o.colour && locked_line && burst(ls, pal_v);
     draw_line(ls, k, col, pal_v, false, false, c_phase, c_mag);
     if (k == std_->active - 1) emit_field();  // the picture is whole: no need to wait for the next field's vsync
+    else maybe_slice(k);
   }
 
   // The field that is being drawn, once its last active line is in. Until this is called, the field start does it
@@ -614,7 +617,36 @@ private:
     if (!o.fields || field_emitted || cur_field < 0) return;
     field_emitted = true;
     const std::vector<uint8_t> &f = cur_field == 0 ? fieldA : fieldB;
-    emit(f, f);
+    if (o.slices > 1) emit_slice(f, slice_from, std_->active, true);
+    else emit(f, f);
+  }
+
+  // o.slices: line k of the field is drawn; at a part's end the lines since the last part go out
+  void maybe_slice(int64_t k) {
+    if (o.slices <= 1 || !o.fields || field_emitted || cur_field < 0 || k < slice_from) return;
+    const int64_t part = (std_->active + o.slices - 1) / o.slices;
+    if (k + 1 - slice_from < part) return;
+    emit_slice(cur_field == 0 ? fieldA : fieldB, slice_from, k + 1, false);
+  }
+
+  // field lines [r0, r1), line-doubled into the picture, then just those rows to the sink
+  void emit_slice(const std::vector<uint8_t> &f, int64_t r0, int64_t r1, bool last) {
+    r0 = std::max<int64_t>(0, std::min<int64_t>(r0, std_->active));
+    r1 = std::max<int64_t>(r0, std::min<int64_t>(r1, std_->active));
+    slice_from = r1;
+    const size_t rowb = static_cast<size_t>(o.width) * 4;
+    for (int64_t r = r0; r < r1; r++) {
+      std::memcpy(frame.data() + (2 * r) * rowb, f.data() + r * rowb, rowb);
+      std::memcpy(frame.data() + (2 * r + 1) * rowb, f.data() + r * rowb, rowb);
+    }
+    if (last) frames_out++;
+    if (r1 == r0 && !last) return;
+    Frame fr{frame.data(), o.width, 2 * std_->active, std_};
+    fr.row0 = static_cast<int>(2 * r0);
+    fr.rows = static_cast<int>(2 * (r1 - r0));
+    fr.last = last;
+    if (fr.rows == 0) fr.row0 = 0, fr.rows = 2;  // an empty last part: the field's end alone (one row again)
+    if (sink) sink(fr);
   }
 
   // NTSC comb: line k is measured now (levels, burst) and the previous one, k - 1, is drawn, combed with
@@ -641,6 +673,7 @@ private:
       };
       draw_line(m.ls, m.k, m.col, false, pair(comb_up, -1), pair(cur, 1), m.phase, m.mag);
       if (m.k == std_->active - 1) emit_field();  // the last line is drawn one line late: the picture is whole
+      else maybe_slice(m.k);
     }
     comb_up = comb_mid;
     comb_mid = cur;
@@ -830,14 +863,9 @@ private:
       double ph = (static_cast<double>(line_longrun_start) - line_start) / T;
       ph -= std::floor(ph + 0.25);  // -> [-0.25, 0.75)
       const bool odd = std::fabs(ph) < 0.25;
-      if (cur_field == 0) {
-        haveA = true;
-        if (o.fields && !field_emitted) emit(fieldA, fieldA);
-      }
-      if (cur_field == 1) {
-        haveB = true;
-        if (o.fields && !field_emitted) emit(fieldB, fieldB);
-      }
+      if (cur_field == 0) haveA = true;
+      if (cur_field == 1) haveB = true;
+      emit_field();  // (unless its last line already sent it)
       if (!o.fields && haveA && haveB) {
         emit(fieldA, fieldB);
         haveA = haveB = false;
@@ -845,6 +873,7 @@ private:
       cur_field = odd ? 0 : 1;
       field_line0 = static_cast<int64_t>(line_idx);
       field_emitted = false;  // the new field's picture has not been shown yet
+      slice_from = 0;
       fields_seen++;
       if (odd) haveB = false;  // a frame is A then B
     }

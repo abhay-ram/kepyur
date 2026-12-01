@@ -31,6 +31,7 @@ int Radio::begin_watch_analog() {
   _snr_t_ms = 0;
   std::lock_guard<std::mutex> l(_m);
   _watch_comb = _comb;  // a decoder rebuilt later in this watch (fallback, shift) keeps it
+  _watch_slices = _slices;
   for (auto &v : _lat) v = 0;
   _snr_db = -1;
   _vstats = {}, _fps = 0;  // the last channel's lock until the new decoder's first second: not this one's
@@ -134,6 +135,7 @@ void Radio::watch_analog(Bank &b) {
   if (!_fe || b.fs != _fe_fs || b.shift_hz != _fe_shift) {
     DecoderOpts o;
     o.comb = _watch_comb;
+    o.slices = _watch_slices;
     _fe = std::make_shared<FrontEnd>(b.fs, b.shift_hz, [this](const Frame &f) { on_frame(f); }, o);
     _fe_fs = b.fs;
     _fe_shift = b.shift_hz;
@@ -258,13 +260,21 @@ void Radio::decode_analog_loop() {
 
 // Decode thread, from inside decode(): a frame is complete. The block in hand carried the end of its field.
 void Radio::on_frame(const Frame &f) {
-  for (int i = 0; i < 3; i++) _lat_sum[i] += _lat_blk[i];
-  _lat_sum[3] += std::chrono::duration<double, std::milli>(Clock::now() - _lat_t).count();
-  // the field went out when the next one's vertical sync began: its lines are from (lines a field - skip) down
-  // to (lines a field - skip - active) line periods old then
-  _lat_sum[4] += ((f.std == &kPal ? 312.5 : 262.5) - f.std->skip - f.std->active / 2.0) * f.std->T_us / 1e3;
-  _lat_n++;
-  if (_live == static_cast<int>(Kind::Analog)) _frames(f);
+  const double dec = std::chrono::duration<double, std::milli>(Clock::now() - _lat_t).count();
+  // How old the new rows' middle line is. A whole field goes out with its last active line (emit_field), so its
+  // middle is half the active lines old; a part of one (slices), half that part's lines. (The fallback, a field
+  // that went out at the next one's vertical sync, is (lines a field - skip - active / 2) old: not counted.)
+  const double field = (f.rows > 0 ? f.rows / 4.0 : f.std->active / 2.0) * f.std->T_us / 1e3;
+  if (f.last) {
+    for (int i = 0; i < 3; i++) _lat_sum[i] += _lat_blk[i];
+    _lat_sum[3] += dec;
+    _lat_sum[4] += field;
+    _lat_n++;
+  }
+  if (_live != static_cast<int>(Kind::Analog)) return;
+  Frame g = f;
+  g.age_ms = static_cast<float>(_lat_blk[0] + _lat_blk[1] + _lat_blk[2] + dec + field);
+  _frames(g);
 }
 
 void Radio::scan_analog(Bank &b) {

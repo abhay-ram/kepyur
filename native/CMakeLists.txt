@@ -84,7 +84,7 @@ endif()
 if(WIN32)
   # frames straight to the screen, no ffplay read-ahead (tools/kp_view.cpp)
   add_executable(kp_view tools/kp_view.cpp)
-  target_link_libraries(kp_view PRIVATE gdi32 user32 dwmapi)
+  target_link_libraries(kp_view PRIVATE d3d11 dxgi gdi32 user32 dwmapi)
   target_compile_options(kp_view PRIVATE -O2 -Wall -Wextra)
 endif()
 

@@ -11,12 +11,17 @@ ICON = os.path.join(HERE, "kepyur.ico")  # scripts/make-icon.py; the shortcut se
 VIEWER = os.path.join(HERE, "build", "windows", "kp_view.exe")  # the low-latency window (native/tools/kp_view.cpp)
 
 
+def use_kp_view():
+    return os.path.exists(VIEWER) and os.environ.get("KP_VIEWER", "kp_view") != "ffplay"
+
+
 def viewer_cmd(w, h, title):
-    """Where kp_live's frames are shown. kp_view keeps one frame on screen: measured ~11 ms behind the pipe
-    against ffplay's ~250 ms at 720x480 (ffplay queues up to 15 MB of packets and 15 MB of frames and no flag
-    takes that away). KP_VIEWER=ffplay asks for ffplay, for its keys and codecs."""
-    if os.path.exists(VIEWER) and os.environ.get("KP_VIEWER", "kp_view") != "ffplay":
-        return [VIEWER, "--size", f"{w}x{h}", "--title", title]
+    """Where kp_live's frames are shown. kp_view takes each field in quarters as it is decoded (kp_live --slices 4)
+    and presents them at once (Direct3D flip model): ~3 ms from the decoder to the screen, against ~250 ms for
+    ffplay at 720x480 (ffplay queues up to 15 MB of packets and 15 MB of frames and no flag takes that away).
+    KP_VIEWER=ffplay asks for ffplay, for its keys and codecs."""
+    if use_kp_view():
+        return [VIEWER, "--slices", "--title", title]
     return ["ffplay", "-hide_banner", "-loglevel", "error", "-window_title", title, "-f", "rawvideo",
             "-pixel_format", "rgb0", "-video_size", f"{w}x{h}", "-framerate", "60", "-fflags", "nobuffer",
             "-flags", "low_delay", "-i", "-"]
@@ -223,6 +228,8 @@ class App:
                 "auto" if self.gain_auto.get() else str(self.gain_db.get())]
         if self.comb.get():
             args.append("--comb")
+        if use_kp_view():
+            args += ["--slices", "4"]  # parts with headers: kp_view --slices only (viewer_cmd)
         return args
 
     def ensure_radio(self, args):

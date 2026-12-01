@@ -26,10 +26,15 @@ struct VideoStd {
 extern const VideoStd kNtsc, kPal;
 
 // A finished picture, 4 bytes per pixel (R, G, B, 0xff). Valid only during the callback.
+// With DecoderOpts::slices the field also comes out in parts as its lines are drawn: rows > 0 says only rows
+// [row0, row0 + rows) of data are new (the rest is the picture as it was), and last that the field is whole.
 struct Frame {
   const uint8_t *data;
   int width, height;  // 720 x 480 (NTSC) / 720 x 576 (PAL)
   const VideoStd *std;
+  int row0 = 0, rows = 0;  // rows 0: the whole picture
+  bool last = true;        // the field (or frame) is complete with this one
+  float age_ms = 0;        // Radio: how old the new rows' middle line is as the frame leaves (filled by on_frame)
 };
 using FrameSink = std::function<void(const Frame &)>;
 
@@ -55,6 +60,8 @@ struct DecoderOpts {
   bool colour = true;          // decode colour (falls back to grey when there is no usable burst)
   bool comb = false;           // NTSC: adaptive 3-line comb for chroma (fewer rainbows on fine detail and
                                // OSD text; ~+60 % decode CPU)
+  int slices = 0;              // > 1 (with fields): each field also goes out in this many parts as it is drawn
+                               // (Frame::rows), so the top of the picture is not held until the bottom is in
 };
 
 class Decoder;

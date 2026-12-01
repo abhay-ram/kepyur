@@ -88,6 +88,11 @@ public:
   // Analog: NTSC chroma comb (DecoderOpts::comb), taken at the next watch(): fewer rainbows on fine detail and
   // OSD text, ~60 % more decode CPU. Off by default.
   void set_comb(bool on);
+  // Analog: send each field in n parts as it is drawn (DecoderOpts::slices), from the next watch on. 0: whole.
+  void set_slices(int n) {
+    std::lock_guard<std::mutex> l(_m);
+    _slices = n;
+  }
   // What a watch does with the adapter's two antennas, from the next watch on (the scan listens on A).
   // One (the default): antenna A. Combine: both combined (analog: added in phase, dsp/combine.h; HDZero: carrier
   // by carrier), through fades one antenna does not ride out, for more CPU. Best: one at a time, the better one
@@ -275,6 +280,7 @@ private:
   bool _fallback = false;  // 40 MS/s kept faulting during a watch: watch at 20 MS/s until open() / set_watch_rate()
   bool _comb = false;
   bool _watch_comb = false;  // _comb as of the current watch (DSP thread only)
+  int _slices = 0, _watch_slices = 0;  // set_slices; as of the current watch
   float _ant_snr[2] = {};    // each antenna's carrier over noise as the combiner sees it, dB
   // decode thread: watch mode runs demod on the DSP thread and the video decoder here (two cores)
   struct DBlock {
