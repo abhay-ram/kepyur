@@ -4,7 +4,7 @@
 set -euo pipefail
 # The build breaks on paths with spaces ("Abhay Ram"), so it runs through a junction inside MSYS2's own folder.
 SRC="$(cd "$(dirname "$0")" && pwd)"
-REPO=/tmp/kepyur-src
+REPO="/tmp/$(basename "$SRC")-src"  # one per checkout (a worktree builds through its own)
 if [ ! -e "$REPO" ]; then cmd //c mklink //J "$(cygpath -w "$REPO")" "$(cygpath -w "$SRC")" >/dev/null; fi
 step() { printf '\n\033[1;36m==== [%s] %s ====\033[0m\n' "$(date +%H:%M:%S)" "$*"; }
 

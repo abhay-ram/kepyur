@@ -1,18 +1,18 @@
-// The gain's rules: whose it is, the reading of the watched stream, and the pick (gain_control.h).
-#include "gain_control.h"
+// The gain's rules: whose it is, the reading of the watched stream, and the pick (analog_gain.h).
+#include "analog_gain.h"
 
 #include <algorithm>
 
 namespace kp {
 
-void GainControl::watch_started(double hz) {
+void AnalogGain::watch_started(double hz) {
   if (std::fabs(hz - _hz) <= kSameCarrierHz) return;
   _c = Carrier();
   _hz = hz;
   _pub_shape = _pub_size = 0;
 }
 
-GainControl::Setting GainControl::for_tune(bool watching) {
+AnalogGain::Setting AnalogGain::for_tune(bool watching) {
   const double hand = _hand_db.load();
   Setting s;
   s.chip = hand < 0 && !_enabled.load();
@@ -21,7 +21,7 @@ GainControl::Setting GainControl::for_tune(bool watching) {
   return s;
 }
 
-bool GainControl::watch(const std::complex<float> *iq, size_t n, int64_t t_ms) {
+bool AnalogGain::watch(const std::complex<float> *iq, size_t n, int64_t t_ms) {
   Carrier &c = _c;
   if (t_ms < c.settle_ms) return false;
   if (c.t0 < 0) c.t0 = t_ms;
@@ -61,13 +61,13 @@ bool GainControl::watch(const std::complex<float> *iq, size_t n, int64_t t_ms) {
   return true;
 }
 
-void GainControl::next_window(int64_t t_ms) {
+void AnalogGain::next_window(int64_t t_ms) {
   _c.s4 = _c.p2 = _c.pw = 0;
   _c.n = 0;
   _c.t0 = t_ms;
 }
 
-void GainControl::changed(int64_t t_ms) {
+void AnalogGain::changed(int64_t t_ms) {
   _c.settle_ms = t_ms + kSettleMs;
   _c.clipped_n = _c.calm_n = 0;
   next_window(-1);

@@ -18,13 +18,16 @@ add_subdirectory(${ROOT}/third_party/wifi-sdr wifi-sdr EXCLUDE_FROM_ALL)
 # proxied transfers missed the chip's deadline at 20 MS/s (90.8 % of banks, 11 restarts in 20 s; this: 100 %, 0)
 target_compile_definitions(wsdrcore PRIVATE WSDR_JS_BULKIN)
 
-add_library(kepyur_dsp STATIC ${ROOT}/native/dsp/video.cpp ${ROOT}/native/dsp/spectrum.cpp ${ROOT}/native/dsp/log.cpp)
+add_library(kepyur_dsp STATIC ${ROOT}/native/dsp/video.cpp ${ROOT}/native/dsp/spectrum.cpp ${ROOT}/native/dsp/combine.cpp
+  ${ROOT}/native/dsp/log.cpp)
 target_include_directories(kepyur_dsp PUBLIC ${ROOT}/native/dsp)
 target_compile_options(kepyur_dsp PRIVATE -O3 -ffast-math)
 
 set(LIBUSB_PREFIX "" CACHE PATH "where web/libusb installed libusb-1.0.a")
 # usb_abort.cpp: WebUSB cannot cancel a transfer; a stopped stream's reads are aborted instead (--wrap)
-add_executable(kepyur kepyur_web.cpp usb_abort.cpp ${ROOT}/native/radio/radio.cpp)
+# analog only: HDZero needs 40 MS/s, WebUSB carries 20 (radio.h builds without it under Emscripten)
+add_executable(kepyur kepyur_web.cpp usb_abort.cpp ${ROOT}/native/radio/radio.cpp ${ROOT}/native/radio/watch_analog.cpp
+  ${ROOT}/native/radio/rules.cpp)
 target_include_directories(kepyur PRIVATE ${ROOT}/native/radio)
 target_compile_options(kepyur PRIVATE -O2 -Wall)
 target_link_libraries(kepyur kepyur_dsp wsdrcore)

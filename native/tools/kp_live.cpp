@@ -2,16 +2,20 @@
 //   kp_live --scan [--frames]               scan, then watch the strongest pilot
 //   kp_live --watch 5769 [--frames]         watch one frequency (MHz)
 //   ... --comb                             NTSC chroma comb (fewer rainbows on fine detail and OSD text)
-//   ... --gain auto | DB                   auto (the default: 15 dB, 0 dB while the stream clips, gain_control.h)
-//                                          or one fixed gain in dB (0..~49), written while streaming either way
+//   ... --gain auto | DB | chip            auto (the default: 15 dB, 0 dB while the stream clips, analog_gain.h),
+//                                          one fixed gain in dB (0..~49), or the chip's own AGC (white sparkles
+//                                          at close range); written while streaming
+//   ... --antennas 1|2|best                the adapter's two antennas: 1 = antenna A (default), 2 = combined,
+//                                          best = the cleaner one at a time (also --diversity one|combine|best)
+//   ... --record SECONDS PREFIX             save the first SECONDS of the watch as PREFIX.cs16 + .json
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
 //   kp_live --ctl --frames                  open the adapter and then take commands on stdin, one per line:
-//                                             watch <mhz> | scan | stop | gain <auto|db> | comb <0|1> |
-//                                             rate <1|2> | quit        (end of stdin is quit too)
+//                                             watch <mhz> | scan | stop | gain <auto|db|chip> | comb <0|1> |
+//                                             rate <1|2> | antennas <1|2|best> | quit   (end of stdin is quit too)
 //                                           This is what the launcher uses: the bring-up costs ~5 s, so it happens
 //                                           once at launch and a watch after that is a tune.
-// Env: KP_APP_GAIN=0 (debug) hands --gain auto back to the chip's own AGC, to see its steps beside this one's.
+// Env: KP_APP_GAIN=0 or KP_CHIP_GAIN=1 (debug) hands --gain auto back to the chip's own AGC, to see its steps.
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -50,7 +54,7 @@ static void try_usb3() {
   std::string port;
   for (ssize_t i = 0, n = libusb_get_device_list(ctx, &list); i < n; i++) {
     libusb_device_descriptor dd{};
-    if (libusb_get_device_descriptor(list[i], &dd) != 0 || wsdr::model_pid(dd.idVendor, dd.idProduct) != wsdr::kPid8812bu)
+    if (libusb_get_device_descriptor(list[i], &dd) != 0 || wsdr::realtek_pid(dd.idVendor, dd.idProduct) != wsdr::kPid8812bu)
       continue;
     uint8_t p[8];
     const int np = libusb_get_port_numbers(list[i], p, sizeof p);
@@ -73,7 +77,16 @@ int main(int argc, char **argv) {
   int rate = 1;
   int watch_rate = 1;  // 40 MS/s (--watch-rate 2: 20 MS/s)
   bool frames = false, usb3 = true, comb = false, ctl = false;
-  double gain = -1;  // < 0: the radio picks it (gain_control.h); else fixed in dB. The chip's own AGC is never on.
+  double gain = Radio::kGainAuto;  // auto: the radio picks it (analog_gain.h); else fixed in dB; < 0 the chip's AGC
+  Diversity diversity = Diversity::One;
+  double rec_secs = 0;
+  std::string rec_prefix;
+  const auto parse_gain = [](const std::string &g) {
+    return g == "auto" || g == "app" ? Radio::kGainAuto : g == "chip" ? -1.0 : std::atof(g.c_str());
+  };
+  const auto parse_div = [](const std::string &v) {
+    return v == "best" ? Diversity::Best : v == "2" || v == "combine" ? Diversity::Combine : Diversity::One;
+  };
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
     if (k == "--scan") mode = "scan";
@@ -83,14 +96,13 @@ int main(int argc, char **argv) {
     else if (k == "--comb") comb = true;
     else if (k == "--ctl") ctl = true;
     // --gain auto (the default) or a fixed gain in dB (0..~49), AGC off either way
-    else if (k == "--gain" && i + 1 < argc) {
-      const std::string g = argv[++i];
-      gain = g == "auto" || g == "app" ? -1 : std::atof(g.c_str());
-    }
+    else if (k == "--gain" && i + 1 < argc) gain = parse_gain(argv[++i]);
+    else if ((k == "--antennas" || k == "--diversity") && i + 1 < argc) diversity = parse_div(argv[++i]);
+    else if (k == "--record" && i + 2 < argc) { rec_secs = std::atof(argv[++i]); rec_prefix = argv[++i]; }
     else if (k == "--no-usb3") usb3 = false;
     else if (k == "--watch-rate" && i + 1 < argc) watch_rate = std::atoi(argv[++i]);
     else if (k == "-v") set_log_debug(true);
-    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--frames] [--comb] [--gain auto|DB] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--frames] [--comb] [--gain auto|DB|chip] [--antennas 1|2|best] [--record SECONDS PREFIX] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
@@ -125,8 +137,10 @@ int main(int argc, char **argv) {
   }
   radio.set_watch_rate(watch_rate);
   radio.set_comb(comb);
+  if (const char *e = std::getenv("KP_APP_GAIN"); e && *e == '0' && gain >= Radio::kGainAuto) gain = -1;  // debug
   radio.set_gain(gain);
-  if (const char *e = std::getenv("KP_APP_GAIN")) radio.set_app_gain(*e != '0');  // debug: the chip's own AGC
+  radio.set_diversity(diversity);
+  if (rec_secs > 0) radio.record(rec_secs, rec_prefix);
   open_done_ms = now_ms();
   KP_LOGI("startup: adapter up %lld ms after the process started", (long long)(open_done_ms - t_usb3));
 
@@ -143,26 +157,30 @@ int main(int argc, char **argv) {
         const std::string cmd = line.substr(0, sp), arg = sp == std::string::npos ? "" : line.substr(sp + 1);
         if (cmd == "watch" && !arg.empty()) {
           watching_hz = std::atof(arg.c_str()) * 1e6;
-          radio.watch(watching_hz);
+          radio.watch(watching_hz, Kind::Analog);
           KP_LOGI("ctl: watch %.3f MHz", watching_hz / 1e6);
         } else if (cmd == "scan") {
-          radio.scan(watching_hz);
+          radio.scan(kAnalog, watching_hz, Kind::Analog);
           KP_LOGI("ctl: scan");
         } else if (cmd == "stop") {
           radio.idle();
           KP_LOGI("ctl: stop");
         } else if (cmd == "gain" && !arg.empty()) {
-          radio.set_gain(arg == "auto" || arg == "app" ? -1 : std::atof(arg.c_str()));
-          if (watching_hz > 0) radio.watch(watching_hz);  // take it now, not at the next watch
+          radio.set_gain(parse_gain(arg));
+          if (watching_hz > 0) radio.watch(watching_hz, Kind::Analog);  // take it now, not at the next watch
           KP_LOGI("ctl: gain %s", arg.c_str());
         } else if (cmd == "comb" && !arg.empty()) {
           radio.set_comb(arg != "0");
-          if (watching_hz > 0) radio.watch(watching_hz);  // a new decoder takes the comb
+          if (watching_hz > 0) radio.watch(watching_hz, Kind::Analog);  // a new decoder takes the comb
           KP_LOGI("ctl: comb %d", arg != "0" ? 1 : 0);
         } else if (cmd == "rate" && !arg.empty()) {
           radio.set_watch_rate(std::atoi(arg.c_str()));
-          if (watching_hz > 0) radio.watch(watching_hz);
+          if (watching_hz > 0) radio.watch(watching_hz, Kind::Analog);
           KP_LOGI("ctl: rate %s", arg.c_str());
+        } else if (cmd == "antennas" && !arg.empty()) {
+          radio.set_diversity(parse_div(arg));
+          if (watching_hz > 0) radio.watch(watching_hz, Kind::Analog);  // from the next watch on
+          KP_LOGI("ctl: antennas %s", arg.c_str());
         } else if (cmd == "quit" || cmd.empty()) {
           break;
         }
@@ -171,9 +189,9 @@ int main(int argc, char **argv) {
       g_stop = true;  // stdin ended (the launcher went away)
     }).detach();
   } else if (mode == "scan") {
-    radio.scan();
+    radio.scan(kAnalog);
   } else if (mode == "watch") {
-    radio.watch(mhz * 1e6);
+    radio.watch(mhz * 1e6, Kind::Analog);
   } else {
     radio.stream_test(rate, secs);
   }

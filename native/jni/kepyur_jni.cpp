@@ -1,5 +1,6 @@
 // kepyur JNI: the Kotlin app's view of the radio (com.kepyur.app.Native).
 // Frames go straight to the video Surface on a render thread (latest frame wins, the DSP thread never waits).
+#include <sys/stat.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -52,6 +53,8 @@ public:
     _th.join();
     set_window(nullptr);
   }
+  // ms from post() to the frame being in the screen's queue, smoothed (Radio::note_display)
+  float display_ms() const { return _display_ms; }
   void set_window(ANativeWindow *w) {
     std::lock_guard<std::mutex> l(_m);
     if (_win) ANativeWindow_release(_win);
@@ -65,6 +68,7 @@ public:
       _w = f.width;
       _h = f.height;
       _pending.assign(f.data, f.data + static_cast<size_t>(f.width) * f.height * 4);
+      if (!_have) _t_post = std::chrono::steady_clock::now();  // (a frame replaced before it was shown: the older one's time)
       _have = true;
     }
     _cv.notify_one();
@@ -76,11 +80,13 @@ private:
     int w = 0, h = 0;
     for (;;) {
       ANativeWindow *win;
+      std::chrono::steady_clock::time_point t_post;
       {
         std::unique_lock<std::mutex> l(_m);
         _cv.wait(l, [&] { return _have || _stop; });
         if (_stop) return;
         px.swap(_pending);
+        t_post = _t_post;
         w = _w;
         h = _h;
         _have = false;
@@ -100,6 +106,8 @@ private:
           std::memcpy(static_cast<uint32_t *>(buf.bits) + static_cast<size_t>(y) * buf.stride,
                       px.data() + static_cast<size_t>(y) * w * 4, static_cast<size_t>(cols) * 4);
         ANativeWindow_unlockAndPost(win);
+        const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t_post).count();
+        _display_ms = _display_ms + 0.1f * (ms - _display_ms);
       }
       ANativeWindow_release(win);
     }
@@ -111,6 +119,8 @@ private:
   std::vector<uint8_t> _pending;
   int _w = 0, _h = 0;
   bool _have = false, _stop = false;
+  std::chrono::steady_clock::time_point _t_post;  // under _m: when the frame in _pending came
+  std::atomic<float> _display_ms{0};
   std::thread _th;
 };
 
@@ -126,13 +136,28 @@ JNIEXPORT void JNICALL Java_com_kepyur_app_Native_init(JNIEnv *env, jclass, jstr
   const char *p = env->GetStringUTFChars(log_path, nullptr);
   {
     std::lock_guard<std::mutex> lk(g_log_m);
-    if (!g_log) g_log = std::fopen(p, "a");
+    if (!g_log) {
+      // the file only ever grew: over 4 MB (a watch writes about 0.25 MB an hour) it becomes the one older file
+      // shortcut: the size is looked at when the app starts only, look while it runs if one run can write MBs
+      struct stat st;
+      if (stat(p, &st) == 0 && st.st_size > (4 << 20)) std::rename(p, (std::string(p) + ".1").c_str());
+      g_log = std::fopen(p, "a");
+    }
   }
   env->ReleaseStringUTFChars(log_path, p);
   set_log_sink(file_sink);
   if (!g_render) g_render = std::make_unique<Renderer>();
-  if (!g_radio) g_radio = std::make_unique<Radio>([](const Frame &f) { g_render->post(f); });
-  KP_LOGI("kepyur native ready");
+  if (!g_radio)
+    g_radio = std::make_unique<Radio>([](const Frame &f) {
+      g_render->post(f);
+      g_radio->note_display(g_render->display_ms());
+    });
+  char day[16];  // the file's lines carry the time only: the date once per start, to find a flight afterwards
+  const time_t now = time(nullptr);
+  tm t;
+  localtime_r(&now, &t);
+  strftime(day, sizeof day, "%Y-%m-%d", &t);
+  KP_LOGI("kepyur native ready, %s", day);
 }
 
 JNIEXPORT jstring JNICALL Java_com_kepyur_app_Native_usb3Switch(JNIEnv *env, jclass, jint fd) {
@@ -164,14 +189,28 @@ JNIEXPORT jboolean JNICALL Java_com_kepyur_app_Native_superspeed(JNIEnv *, jclas
   return g_radio && g_radio->superspeed();
 }
 
-JNIEXPORT void JNICALL Java_com_kepyur_app_Native_scan(JNIEnv *, jclass) {
+// systems: 1 analog, 2 HDZero, 3 both. kind: 0 analog, 1 HDZero.
+JNIEXPORT void JNICALL Java_com_kepyur_app_Native_scan(JNIEnv *, jclass, jint systems, jdouble prefer_hz, jint prefer_kind) {
   std::lock_guard<std::mutex> l(g_api);
-  if (g_radio && g_radio->is_open()) g_radio->scan();
+  if (g_radio && g_radio->is_open()) g_radio->scan(systems, prefer_hz, prefer_kind == 1 ? Kind::Hdz : Kind::Analog);
 }
 
-JNIEXPORT void JNICALL Java_com_kepyur_app_Native_watch(JNIEnv *, jclass, jdouble hz) {
+JNIEXPORT void JNICALL Java_com_kepyur_app_Native_stopScan(JNIEnv *, jclass) {
   std::lock_guard<std::mutex> l(g_api);
-  if (g_radio && g_radio->is_open()) g_radio->watch(hz);
+  if (g_radio && g_radio->is_open()) g_radio->stop_scan();
+}
+
+JNIEXPORT void JNICALL Java_com_kepyur_app_Native_watch(JNIEnv *, jclass, jdouble hz, jint kind) {
+  std::lock_guard<std::mutex> l(g_api);
+  if (g_radio && g_radio->is_open()) g_radio->watch(hz, kind == 1 ? Kind::Hdz : Kind::Analog);
+}
+
+// The standard 5.8 GHz channels, for tuning to one by name: [{"name":"R1","mhz":5658}, ...]
+JNIEXPORT jstring JNICALL Java_com_kepyur_app_Native_channels(JNIEnv *env, jclass) {
+  std::string o = "[";
+  for (const auto &c : fpv_channels())
+    o += std::string(o.size() > 1 ? "," : "") + "{\"name\":\"" + c.name + "\",\"mhz\":" + std::to_string(static_cast<int>(c.mhz)) + "}";
+  return env->NewStringUTF((o + "]").c_str());
 }
 
 JNIEXPORT void JNICALL Java_com_kepyur_app_Native_streamTest(JNIEnv *, jclass, jint rate_sel, jdouble seconds) {
@@ -191,6 +230,14 @@ JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setComb(JNIEnv *, jclass, jboo
   if (g_radio) g_radio->set_comb(on);
 }
 
+JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setDiversity(JNIEnv *, jclass, jint mode) {  // Native.DIV_*
+  if (g_radio) g_radio->set_diversity(mode == 2 ? kp::Diversity::Best : mode == 1 ? kp::Diversity::Combine : kp::Diversity::One);
+}
+
+JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setPin(JNIEnv *, jclass, jint mode) {
+  if (g_radio) g_radio->set_pin(mode);
+}
+
 JNIEXPORT void JNICALL Java_com_kepyur_app_Native_record(JNIEnv *env, jclass, jdouble seconds, jstring prefix) {
   const char *p = env->GetStringUTFChars(prefix, nullptr);
   if (g_radio) g_radio->record(seconds, p);
@@ -200,6 +247,19 @@ JNIEXPORT void JNICALL Java_com_kepyur_app_Native_record(JNIEnv *env, jclass, jd
 JNIEXPORT jstring JNICALL Java_com_kepyur_app_Native_status(JNIEnv *env, jclass) {
   const std::string s = g_radio ? g_radio->status_json() : std::string("{\"open\":false}");
   return env->NewStringUTF(s.c_str());
+}
+
+// out: [columns, rows, then the screen row by row: character code, + 256 for the second font page, 0 = empty].
+// Returns a number that changes whenever the screen does.
+JNIEXPORT jint JNICALL Java_com_kepyur_app_Native_osd(JNIEnv *env, jclass, jshortArray out) {
+  hdz::Osd o;
+  if (!g_radio || env->GetArrayLength(out) < 2 + hdz::Osd::COLS * hdz::Osd::ROWS) return -1;
+  const uint32_t gen = g_radio->osd(o);
+  jshort v[2 + hdz::Osd::COLS * hdz::Osd::ROWS] = {jshort(o.cols), jshort(o.rows)};
+  for (int r = 0; r < o.rows; r++)
+    for (int c = 0; c < o.cols; c++) v[2 + r * o.cols + c] = jshort(o.cell[r][c]);
+  env->SetShortArrayRegion(out, 0, 2 + o.cols * o.rows, v);
+  return jint(gen & 0x7fffffff);
 }
 
 JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setSurface(JNIEnv *env, jclass, jobject surface) {

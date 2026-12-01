@@ -96,7 +96,7 @@ std::string usb3() {
   for (ssize_t i = 0; i < n; i++) {
     libusb_device_descriptor dd{};
     if (libusb_get_device_descriptor(list[i], &dd) == 0 &&
-        wsdr::model_pid(dd.idVendor, dd.idProduct) == wsdr::kPid8812bu) {
+        wsdr::realtek_pid(dd.idVendor, dd.idProduct) == wsdr::kPid8812bu) {
       bus = libusb_get_bus_number(list[i]);
       port = port_path(list[i]);
       speed = libusb_get_device_speed(list[i]);
@@ -132,12 +132,12 @@ void run(const std::string &line) {
     } else if (op == "scan") {
       double mhz = 0;
       in >> mhz;
-      g_radio->scan(mhz * 1e6);
+      g_radio->scan(kp::kAnalog, mhz * 1e6);
       reply(op, true, "scanning");
     } else if (op == "watch") {
       double mhz = 0;
       in >> mhz;
-      g_radio->watch(mhz * 1e6);
+      g_radio->watch(mhz * 1e6, kp::Kind::Analog);
       reply(op, true, "watching");
     } else if (op == "test") {
       int r = 2;

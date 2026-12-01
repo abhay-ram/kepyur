@@ -1,5 +1,5 @@
 // kepyur radio: the adapter's gain, by hand or left to the radio ("Auto"). Ported from Auburn/fpvDROID's
-// radio/gain_control.h (their commit dcb5b75) with the comments and the numbers kept as they measured them.
+// radio/analog_gain.h (their commit dcb5b75) with the comments and the numbers kept as they measured them.
 //
 // The chip's own gain control is made for Wi-Fi frames. With it on, the chip's frame detector takes an FM video
 // signal for the start of a frame about once a line: the gain steps (up to some 13 dB, for 12 us, and back;
@@ -50,7 +50,7 @@
 
 namespace kp {
 
-class GainControl {
+class AnalogGain {
 public:
   static constexpr double kHigh = 15, kLow = 0;  // dB on wifi-sdr's scale (RxSettings::gain_db)
   // A clipped stream has its gain down a tenth of a second on, and gets it back under half a second after there is
