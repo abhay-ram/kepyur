@@ -21,7 +21,8 @@ def viewer_cmd(w, h, title):
     ffplay at 720x480 (ffplay queues up to 15 MB of packets and 15 MB of frames and no flag takes that away).
     KP_VIEWER=ffplay asks for ffplay, for its keys and codecs."""
     if use_kp_view():
-        return [VIEWER, "--slices", "--title", title]
+        # fullscreen: in a window Windows may composite it (~14 ms more); f toggles it back to a window
+        return [VIEWER, "--slices", "--fullscreen", "--title", title]
     return ["ffplay", "-hide_banner", "-loglevel", "error", "-window_title", title, "-f", "rawvideo",
             "-pixel_format", "rgb0", "-video_size", f"{w}x{h}", "-framerate", "60", "-fflags", "nobuffer",
             "-flags", "low_delay", "-i", "-"]
