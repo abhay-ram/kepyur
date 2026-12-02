@@ -17,6 +17,10 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 namespace kp {
 
 int64_t now_ms() {
@@ -87,12 +91,20 @@ void Radio::open(int fd) {
   // minute and the default 256 (10 ms) then missed the chip's deadline (2026-11-24)
   s.depth = 768;
 #endif
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
-  // Windows' USB stack (WinUSB, and Chrome's WebUSB on top of it) delivers a bank now and then 0.1-0.8 ms past its
-  // deadline; on some PCs every stream's first bank (~240 us late, every start). Deliver it (a few damaged samples)
-  // instead of restarting the stream, which on those PCs never gets past its first bank (wifi-sdr
-  // RxSettings::soft_deadline, BojanJ). On the web it is on for every OS: late banks elsewhere are rare and cheap.
+  // Windows' USB stack (WinUSB, and Chrome's WebUSB on top of it) stops taking bulk-IN data for 0.1-0.8 ms now and
+  // then: a bank ships past its deadline (on some PCs every stream's first bank, ~240 us late) and during a stall
+  // the chip cuts data packets short. Deliver those banks (a few damaged samples) instead of restarting the stream
+  // (wifi-sdr RxSettings::soft_deadline, BojanJ), and keep 2048 reads queued as the native Windows build does
+  // (256 delivered ~45 % of the banks there, 2048 77-88 %). On the web only when the browser runs on Windows:
+  // elsewhere the stream is set up exactly as before.
+#ifdef _WIN32
   s.soft_deadline = true;
+#elif defined(__EMSCRIPTEN__)
+  if (EM_ASM_INT({ return /Windows/.test(navigator.userAgent) ? 1 : 0; })) {
+    s.soft_deadline = true;
+    s.depth = 2048;
+    KP_LOGI("radio: browser on Windows: soft deadline, 2048 reads queued");
+  }
 #endif
   KP_LOGI("radio: opening adapter (%s)", fd >= 0 ? "Android fd" : "bus scan");
   rx->open(wsdr::kPid8812bu, s, -1, {}, fd);
