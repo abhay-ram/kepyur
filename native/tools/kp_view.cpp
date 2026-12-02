@@ -43,6 +43,8 @@
 namespace {
 
 constexpr UINT kFrameMsg = WM_APP + 1;
+constexpr UINT kFullscreenMsg = WM_APP + 2;
+std::atomic<bool> g_fullscreen_pending{false};
 
 // The picture (rgb0, g_w x g_h) and which of its rows are new since the last draw.
 std::mutex g_m;
@@ -383,6 +385,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
     return 0;
+  case kFullscreenMsg:  // --fullscreen: the first picture is in
+    toggle_fullscreen(hwnd);
+    SetForegroundWindow(hwnd);
+    return 0;
   case WM_PAINT: {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(hwnd, &ps);
@@ -465,6 +471,7 @@ void reader() {
         g_st.n_age++;
       }
     }
+    if (g_fullscreen_pending.exchange(false)) PostMessage(g_hwnd, kFullscreenMsg, 0, 0);
     if (g_gdi) PostMessage(g_hwnd, kFrameMsg, 0, 0);
     else SetEvent(g_wake);
   }
@@ -584,7 +591,9 @@ int main(int argc, char **argv) {
     g_gdi = true;
   }
   ShowWindow(g_hwnd, SW_SHOW);
-  if (fullscreen) toggle_fullscreen(g_hwnd);
+  // --fullscreen waits for the first picture: until then (the adapter's bring-up takes 5-20 s) a small black
+  // window, not a black screen that looks broken
+  g_fullscreen_pending = fullscreen;
   SetForegroundWindow(g_hwnd);  // a viewer comes to the front (ffplay does), so the keys reach it
   UpdateWindow(g_hwnd);
   std::thread rt;
