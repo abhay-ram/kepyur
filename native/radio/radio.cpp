@@ -87,6 +87,13 @@ void Radio::open(int fd) {
   // minute and the default 256 (10 ms) then missed the chip's deadline (2026-11-24)
   s.depth = 768;
 #endif
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+  // Windows' USB stack (WinUSB, and Chrome's WebUSB on top of it) delivers a bank now and then 0.1-0.8 ms past its
+  // deadline; on some PCs every stream's first bank (~240 us late, every start). Deliver it (a few damaged samples)
+  // instead of restarting the stream, which on those PCs never gets past its first bank (wifi-sdr
+  // RxSettings::soft_deadline, BojanJ). On the web it is on for every OS: late banks elsewhere are rare and cheap.
+  s.soft_deadline = true;
+#endif
   KP_LOGI("radio: opening adapter (%s)", fd >= 0 ? "Android fd" : "bus scan");
   rx->open(wsdr::kPid8812bu, s, -1, {}, fd);
   const auto caps = rx->caps();
