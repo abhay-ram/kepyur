@@ -57,12 +57,18 @@ const ADAPTERS = [[0x2357, 0x0115], [0x2357, 0x012d], [0x2357, 0x0138], [0x0bda,
 const bulk = { gen: 0, inflight: 0, M: null };
 const openedAdapter = async () =>
   (await navigator.usb.getDevices()).find((d) => d.opened && ADAPTERS.some(([v, p]) => d.vendorId === v && d.productId === p));
+// Each transferIn gets its ring slot when it is submitted, not when it completes: USB delivers a bulk pipe's data
+// in submission order, but WebUSB does not promise its promises resolve in that order. Chrome on Windows resolves
+// some out of order; slots taken at completion then swapped 16 KiB pieces of the stream (framing faults a few
+// hundred banks in, sample data where a packet header belongs). Where completions are in order (Linux, macOS) the
+// slots are the same as before.
 function wsdrBulkStart(ctl, done, len, status, buf, ring, depth, slot) {
   const gen = ++bulk.gen;
   const H32 = bulk.M.HEAP32, U8 = bulk.M.HEAPU8;
-  let n = 0;
-  const put = (bytes, st) => {
-    const k = n++ % ring;
+  let n = 0;          // transfers submitted (the next one's slot is n % ring)
+  let lastDone = -1;  // the highest submission index completed so far
+  let swapped = 0, swapLog = performance.now();
+  const put = (k, bytes, st) => {
     if (bytes) U8.set(bytes, buf + k * slot);
     H32[(len >> 2) + k] = bytes ? bytes.length : 0;
     H32[(status >> 2) + k] = st;
@@ -72,22 +78,30 @@ function wsdrBulkStart(ctl, done, len, status, buf, ring, depth, slot) {
   (async () => {
     const dev = await openedAdapter();
     if (gen !== bulk.gen) return;
-    if (!dev) return put(null, 1);
+    if (!dev) return put(n++ % ring, null, 1);
     const submit = () => {
+      const i = n++, k = i % ring;
       bulk.inflight++;
       dev.transferIn(4, slot).then((r) => {
         bulk.inflight--;
         if (gen !== bulk.gen) return;
-        put(new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength), r.status === 'ok' ? 0 : 1);
+        if (i < lastDone) swapped++;
+        else lastDone = i;
+        put(k, new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength), r.status === 'ok' ? 0 : 1);
+        if (swapped && performance.now() - swapLog > 2000) {
+          self.postMessage({ t: 'log', text: `bulk-IN: ${swapped} transfers completed out of order (kept in order)` });
+          swapped = 0;
+          swapLog = performance.now();
+        }
         submit();
       }, (e) => {
         bulk.inflight--;
         if (gen !== bulk.gen) return;
         self.postMessage({ t: 'log', text: `bulk-IN: ${e}` });
-        put(null, 1);
+        put(k, null, 1);
       });
     };
-    for (let i = 0; i < depth; i++) submit();
+    for (let j = 0; j < depth; j++) submit();
   })();
 }
 function wsdrBulkStop(ctl) {
