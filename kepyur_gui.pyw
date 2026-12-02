@@ -1,14 +1,21 @@
 """kepyur launcher: pick a channel (or scan), toggle options, watch live status. Video opens in an ffplay window.
-Run: pythonw kepyur_gui.pyw  (needs build/windows/kp_live.exe and ffplay on PATH)
+Run: pythonw kepyur_gui.pyw (needs build/windows/kp_live.exe), or the packaged kepyur.exe (scripts/package-windows.ps1)
 The Desktop / Start Menu shortcut comes from scripts/make-shortcut.ps1; the icon from scripts/make-icon.py."""
 import json, os, queue, subprocess, threading, time, tkinter as tk
 from tkinter import ttk
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-EXE = os.path.join(HERE, "build", "windows", "kp_live.exe")
-LOG = os.path.join(HERE, "build", "windows", "kp_live.log")
+import sys
+
+# From the clone (pythonw kepyur_gui.pyw): the tools in build/windows. As the packaged kepyur.exe (PyInstaller,
+# scripts/package-windows.ps1): the folder of the exe, with the tools in bin/.
+HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+BIN = os.path.join(HERE, "bin") if os.path.isdir(os.path.join(HERE, "bin")) else os.path.join(HERE, "build", "windows")
+EXE = os.path.join(BIN, "kp_live.exe")
+LOG = os.path.join(BIN, "kp_live.log")
 ICON = os.path.join(HERE, "kepyur.ico")  # scripts/make-icon.py; the shortcut sets it too
-VIEWER = os.path.join(HERE, "build", "windows", "kp_view.exe")  # the low-latency window (native/tools/kp_view.cpp)
+VIEWER = os.path.join(BIN, "kp_view.exe")  # the low-latency window (native/tools/kp_view.cpp)
+FIX_DRIVER = next((p for p in (os.path.join(BIN, "fix-driver.ps1"), os.path.join(HERE, "scripts", "fix-driver.ps1"))
+                   if os.path.exists(p)), os.path.join(HERE, "scripts", "fix-driver.ps1"))
 
 
 def use_kp_view():
@@ -142,6 +149,8 @@ class App:
         self.b_slam = ttk.Button(act, text="3D SLAM", command=self.start_slam)
         self.slam = None
         for b in (self.b_watch, self.b_scan, self.b_stop, self.b_slam, self.b_fix):
+            if b is self.b_slam and not os.path.exists(SLAM_PY):
+                continue  # no SLAM set up beside this kepyur (the packaged one): no button
             b.pack(side="left", padx=(0, 6))
 
         # status
@@ -194,7 +203,7 @@ class App:
 
     def fix_driver(self):
         self.msg.config(text="Switching the adapter to WinUSB… approve the Windows prompt.", fg=ACC)
-        script = os.path.join(HERE, "scripts", "fix-driver.ps1")
+        script = FIX_DRIVER
 
         def run():
             ok = run_as_admin("powershell.exe", f'-NoProfile -ExecutionPolicy Bypass -File "{script}"')
