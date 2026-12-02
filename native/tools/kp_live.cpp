@@ -1,6 +1,8 @@
 // kp_live: kepyur's radio (scan / watch / stream test) on the desktop with the adapter plugged in.
 //   kp_live --scan [--frames]               scan, then watch the strongest pilot
 //   kp_live --watch 5769 [--frames]         watch one frequency (MHz)
+//   ... --hdz                              the watch is HDZero (digital), not analog
+//   ... --system analog|hdz|both           what --scan looks for (default analog; both: HDZero's R1..R8 first)
 //   ... --comb                             NTSC chroma comb (fewer rainbows on fine detail and OSD text)
 //   ... --gain auto | DB | chip            auto (the default: 15 dB, 0 dB while the stream clips, analog_gain.h),
 //                                          one fixed gain in dB (0..~49), or the chip's own AGC (white sparkles
@@ -82,6 +84,7 @@ int main(int argc, char **argv) {
   int rate = 1;
   int watch_rate = 1;  // 40 MS/s (--watch-rate 2: 20 MS/s)
   int slices = 0;      // --slices N: parts with headers (kp_slice.h)
+  int systems = kAnalog;  // --hdz / --system: what a watch decodes and a scan looks for (kAnalog, kHdz, kBoth)
   bool frames = false, usb3 = true, comb = false, ctl = false;
   double gain = Radio::kGainAuto;  // auto: the radio picks it (analog_gain.h); else fixed in dB; < 0 the chip's AGC
   Diversity diversity = Diversity::One;
@@ -108,8 +111,13 @@ int main(int argc, char **argv) {
     else if (k == "--record" && i + 2 < argc) { rec_secs = std::atof(argv[++i]); rec_prefix = argv[++i]; }
     else if (k == "--no-usb3") usb3 = false;
     else if (k == "--watch-rate" && i + 1 < argc) watch_rate = std::atoi(argv[++i]);
+    else if (k == "--hdz") systems = kHdz;
+    else if (k == "--system" && i + 1 < argc) {
+      const std::string v = argv[++i];
+      systems = v == "hdz" || v == "hdzero" ? kHdz : v == "both" ? kBoth : kAnalog;
+    }
     else if (k == "-v") set_log_debug(true);
-    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--frames [--slices N]] [--comb] [--gain auto|DB|chip] [--antennas 1|2|best] [--record SECONDS PREFIX] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--hdz | --system analog|hdz|both] [--frames [--slices N]] [--comb] [--gain auto|DB|chip] [--antennas 1|2|best] [--record SECONDS PREFIX] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
@@ -214,9 +222,9 @@ int main(int argc, char **argv) {
       g_stop = true;  // stdin ended (the launcher went away)
     }).detach();
   } else if (mode == "scan") {
-    radio.scan(kAnalog);
+    radio.scan(systems);
   } else if (mode == "watch") {
-    radio.watch(mhz * 1e6, Kind::Analog);
+    radio.watch(mhz * 1e6, systems == kHdz ? Kind::Hdz : Kind::Analog);
   } else {
     radio.stream_test(rate, secs);
   }

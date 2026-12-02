@@ -8,13 +8,8 @@ endif()
 set(KEPYUR_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 option(KEPYUR_RADIO "Build the radio (wifi-sdr + devourer + libusb)" ON)
 option(KEPYUR_QUEST "Quest: the OpenXR scene (native/quest)" OFF)
-# Windows desktop: analog only (HDZero's DSP and radio parts are built for Android and Linux; radio.h builds
-# without them under KP_HDZ=0, as the web build does)
-if(WIN32)
-  set(KEPYUR_HDZ_DEFAULT OFF)
-else()
-  set(KEPYUR_HDZ_DEFAULT ON)
-endif()
+# HDZero (dsp/hdz, radio/watch_hdz.cpp) on every desktop too: on Windows the radio pins no threads (cores.cpp)
+set(KEPYUR_HDZ_DEFAULT ON)
 option(KEPYUR_HDZ "HDZero (dsp/hdz and radio/watch_hdz.cpp)" ${KEPYUR_HDZ_DEFAULT})
 
 # ---- DSP: no hardware, shared by the app and the desktop tools ----
