@@ -110,6 +110,10 @@ class App:
         opt.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self.comb = tk.BooleanVar(value=True)
         self.rate = tk.IntVar(value=1)
+        # what Watch decodes on the chosen channel; Scan looks for both and watches whichever is strongest
+        self.system = tk.StringVar(value="analog")
+        ttk.Radiobutton(opt, text="Analog", value="analog", variable=self.system).pack(side="left", padx=(0, 4))
+        ttk.Radiobutton(opt, text="HDZero", value="hdz", variable=self.system).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(opt, text="Colour comb (NTSC)", variable=self.comb).pack(side="left")
         ttk.Radiobutton(opt, text="40 MS/s", value=1, variable=self.rate).pack(side="left", padx=(14, 4))
         ttk.Radiobutton(opt, text="20 MS/s", value=2, variable=self.rate).pack(side="left")
@@ -293,11 +297,12 @@ class App:
         self.send("comb " + ("1" if self.comb.get() else "0"))
         self.send("rate " + str(self.rate.get()))
         self.send("gain " + ("auto" if self.gain_auto.get() else str(self.gain_db.get())))
-        self.send("scan" if mode == "scan" else f"watch {self.mhz.get()}")
+        hdz = self.system.get() == "hdz"
+        self.send("scan both" if mode == "scan" else f"watch {self.mhz.get()}" + (" hdz" if hdz else ""))
         self.active = True
         self.b_stop.config(state="normal")
-        self.msg.config(text=("Scanning… then watching the strongest signal." if mode == "scan"
-                              else f"Watching {self.mhz.get()} MHz."), fg=DIM)
+        self.msg.config(text=("Scanning HDZero and analog… then watching the strongest signal." if mode == "scan"
+                              else f"Watching {self.mhz.get()} MHz ({'HDZero' if hdz else 'analog'})."), fg=DIM)
         self.light.config(text="● starting", fg=ACC)
 
     def say(self, text, fg=DIM):

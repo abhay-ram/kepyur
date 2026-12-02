@@ -16,7 +16,7 @@
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
 //   kp_live --ctl --frames                  open the adapter and then take commands on stdin, one per line:
-//                                             watch <mhz> | scan | stop | gain <auto|db|chip> | comb <0|1> |
+//                                             watch <mhz> [hdz] | scan [analog|hdz|both] | stop | gain <auto|db|chip> | comb <0|1> |
 //                                             rate <1|2> | antennas <1|2|best> | quit   (end of stdin is quit too)
 //                                           This is what the launcher uses: the bring-up costs ~5 s, so it happens
 //                                           once at launch and a watch after that is a tune.
@@ -178,6 +178,7 @@ int main(int argc, char **argv) {
   KP_LOGI("startup: adapter up %lld ms after the process started", (long long)(open_done_ms - t_usb3));
 
   double watching_hz = 0;  // the last watch, so comb/rate can be applied to it without a new command
+  Kind watching_kind = Kind::Analog;  // and what it decodes (watch <mhz> hdz)
   // the status line: once a second (four times in --ctl, for a responsive window), and right after a command
   const auto print_status = [&radio] { std::fprintf(stderr, "%s\n", radio.status_json().c_str()); };
   if (ctl) {
@@ -190,29 +191,31 @@ int main(int argc, char **argv) {
         const std::string cmd = line.substr(0, sp), arg = sp == std::string::npos ? "" : line.substr(sp + 1);
         if (cmd == "watch" && !arg.empty()) {
           watching_hz = std::atof(arg.c_str()) * 1e6;
-          radio.watch(watching_hz, Kind::Analog);
-          KP_LOGI("ctl: watch %.3f MHz", watching_hz / 1e6);
+          watching_kind = arg.find("hdz") != std::string::npos ? Kind::Hdz : Kind::Analog;
+          radio.watch(watching_hz, watching_kind);
+          KP_LOGI("ctl: watch %.3f MHz (%s)", watching_hz / 1e6, watching_kind == Kind::Hdz ? "HDZero" : "analog");
         } else if (cmd == "scan") {
-          radio.scan(kAnalog, watching_hz, Kind::Analog);
-          KP_LOGI("ctl: scan");
+          const int sys = arg == "both" ? kBoth : arg == "hdz" ? kHdz : arg == "analog" ? kAnalog : systems;
+          radio.scan(sys, watching_hz, watching_kind);
+          KP_LOGI("ctl: scan (%s)", sys == kBoth ? "both" : sys == kHdz ? "HDZero" : "analog");
         } else if (cmd == "stop") {
           radio.idle();
           KP_LOGI("ctl: stop");
         } else if (cmd == "gain" && !arg.empty()) {
           radio.set_gain(parse_gain(arg));
-          if (watching_hz > 0) radio.watch(watching_hz, Kind::Analog);  // take it now, not at the next watch
+          if (watching_hz > 0) radio.watch(watching_hz, watching_kind);  // take it now, not at the next watch
           KP_LOGI("ctl: gain %s", arg.c_str());
         } else if (cmd == "comb" && !arg.empty()) {
           radio.set_comb(arg != "0");
-          if (watching_hz > 0) radio.watch(watching_hz, Kind::Analog);  // a new decoder takes the comb
+          if (watching_hz > 0) radio.watch(watching_hz, watching_kind);  // a new decoder takes the comb
           KP_LOGI("ctl: comb %d", arg != "0" ? 1 : 0);
         } else if (cmd == "rate" && !arg.empty()) {
           radio.set_watch_rate(std::atoi(arg.c_str()));
-          if (watching_hz > 0) radio.watch(watching_hz, Kind::Analog);
+          if (watching_hz > 0) radio.watch(watching_hz, watching_kind);
           KP_LOGI("ctl: rate %s", arg.c_str());
         } else if (cmd == "antennas" && !arg.empty()) {
           radio.set_diversity(parse_div(arg));
-          if (watching_hz > 0) radio.watch(watching_hz, Kind::Analog);  // from the next watch on
+          if (watching_hz > 0) radio.watch(watching_hz, watching_kind);  // from the next watch on
           KP_LOGI("ctl: antennas %s", arg.c_str());
         } else if (cmd == "quit" || cmd.empty()) {
           break;
