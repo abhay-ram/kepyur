@@ -40,13 +40,15 @@ C:\venvs\kepyur-pack\Scripts\pip install pyinstaller
 ## 2. Get the source
 
 ```sh
-git clone -b windows-desktop --recurse-submodules https://github.com/abhay-ram/kepyur.git
+git clone -b windows-desktop https://github.com/abhay-ram/kepyur.git
 cd kepyur
+git submodule update --init
+git -C third_party/wifi-sdr submodule update --init
 ```
 
-`third_party/wifi-sdr` comes from `abhay-ram/wifi-sdr` (branch `windows-desktop`): the Windows USB stream
-(soft deadline, trailer resync, a deeper transfer queue) is not upstream yet. Already cloned without
-`--recurse-submodules`: `git submodule update --init --recursive`.
+Not `--recurse-submodules`: that would also fetch the ten reference Wi-Fi drivers inside devourer, which the
+build does not use. `third_party/wifi-sdr` comes from `abhay-ram/wifi-sdr` (branch `windows-desktop`): the
+Windows USB stream (soft deadline, trailer resync, a deeper transfer queue) is not upstream yet.
 
 ## 3. Build
 
