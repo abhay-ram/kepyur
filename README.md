@@ -76,6 +76,8 @@ Settings and the readout.
   Devices → the adapter, e.g. "802.11ac NIC" with USB ID 2357 0115 → WinUSB → Replace Driver). The page walks
   you through it under "First time on Windows?". Untested so far: reports welcome (open the page with `?debug`
   and use Copy report).
+  A native Windows receiver (lower latency, launcher window, a zip to hand on) is built as in
+  [docs/WINDOWS.md](docs/WINDOWS.md).
 - **Linux:** keep the `rtw88_8822bu` driver off the adapter and give your user access to it (a udev rule).
 - **macOS:** nothing to set up.
 
