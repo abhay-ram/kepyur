@@ -32,6 +32,7 @@ int Radio::begin_watch_analog() {
   std::lock_guard<std::mutex> l(_m);
   _watch_comb = _comb;  // a decoder rebuilt later in this watch (fallback, shift) keeps it
   _watch_slices = _slices;
+  _watch_luma = _luma;
   for (auto &v : _lat) v = 0;
   _snr_db = -1;
   _vstats = {}, _fps = 0;  // the last channel's lock until the new decoder's first second: not this one's
@@ -136,6 +137,7 @@ void Radio::watch_analog(Bank &b) {
     DecoderOpts o;
     o.comb = _watch_comb;
     o.slices = _watch_slices;
+    o.luma = _watch_luma;
     _fe = std::make_shared<FrontEnd>(b.fs, b.shift_hz, [this](const Frame &f) { on_frame(f); }, o);
     _fe_fs = b.fs;
     _fe_shift = b.shift_hz;

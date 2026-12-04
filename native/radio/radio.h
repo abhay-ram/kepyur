@@ -84,6 +84,11 @@ public:
   // Analog: NTSC chroma comb (DecoderOpts::comb), taken at the next watch(): fewer rainbows on fine detail and
   // OSD text, ~60 % more decode CPU. Off by default.
   void set_comb(bool on);
+  // Analog: the luma filter (DecoderOpts::luma: 0 standard, 1 soft, 2 smooth), taken at the next watch().
+  void set_luma(int f) {
+    std::lock_guard<std::mutex> l(_m);
+    _luma = f;
+  }
   // Analog: send each field in n parts as it is drawn (DecoderOpts::slices), from the next watch on. 0: whole.
   void set_slices(int n) {
     std::lock_guard<std::mutex> l(_m);
@@ -276,6 +281,7 @@ private:
   bool _fallback = false;  // 40 MS/s kept faulting during a watch: watch at 20 MS/s until open() / set_watch_rate()
   bool _comb = false;
   bool _watch_comb = false;  // _comb as of the current watch (DSP thread only)
+  int _luma = 0, _watch_luma = 0;    // set_luma; as of the current watch
   int _slices = 0, _watch_slices = 0;  // set_slices; as of the current watch
   float _ant_snr[2] = {};    // each antenna's carrier over noise as the combiner sees it, dB
   // decode thread: watch mode runs demod on the DSP thread and the video decoder here (two cores)

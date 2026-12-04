@@ -88,8 +88,14 @@ public:
     Biquad q;
     q.design(1.2e6, fs, 0.54), bq_a.set(0, q), bq_a.set(1, q);
     q.design(1.2e6, fs, 1.31), bq_b.set(0, q), bq_b.set(1, q);
-    q.design(3.0e6, fs, 0.54), bq_a.set(2, q);
-    q.design(3.0e6, fs, 1.31), bq_b.set(2, q);
+    if (o.luma == 0) {  // Butterworth (DecoderOpts::luma)
+      q.design(3.0e6, fs, 0.54), bq_a.set(2, q);
+      q.design(3.0e6, fs, 1.31), bq_b.set(2, q);
+    } else {  // Bessel: the 4th-order's two sections' Q
+      const double fc = o.luma == 1 ? 2.8e6 : 3.0e6;
+      q.design(fc, fs, 0.52), bq_a.set(2, q);
+      q.design(fc, fs, 0.81), bq_b.set(2, q);
+    }
     q.design(1.0e6, fs), bq_a.set(3, q);
     for (auto *v : {&px_f, &px_g, &px_y, &px_u, &px_v}) v->assign(o.width, 0.f);
     px_i.assign(o.width, 0);
@@ -352,8 +358,8 @@ private:
       lo_tr[i] = static_cast<float>(std::cos(a * i));
       lo_ti[i] = static_cast<float>(std::sin(a * i));
     }
-    Biquad q;
-    q.notch(fsc, fs, 1.5);  // the subcarrier out of the picture (also the B/W herringbone)
+    Biquad q;  // (unset: passes through)
+    if (o.luma != 1) q.notch(fsc, fs, o.luma == 2 ? 0.7 : 1.5);  // the subcarrier out of the picture (also the B/W herringbone)
     bq_b.set(3, q);
     comb = o.comb && &s != &kPal;
     comb_w = a;

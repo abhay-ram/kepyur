@@ -4,6 +4,8 @@
 //   ... --hdz                              the watch is HDZero (digital), not analog
 //   ... --system analog|hdz|both           what --scan looks for (default analog; both: HDZero's R1..R8 first)
 //   ... --comb                             NTSC chroma comb (fewer rainbows on fine detail and OSD text)
+//   ... --luma standard|soft|smooth        the luma filter (dsp/video.h DecoderOpts::luma): soft and smooth ring
+//                                          less beside OSD text (standard: the sharpest)
 //   ... --gain auto | DB | chip            auto (the default: 15 dB, 0 dB while the stream clips, analog_gain.h),
 //                                          one fixed gain in dB (0..~49), or the chip's own AGC (white sparkles
 //                                          at close range); written while streaming
@@ -17,6 +19,7 @@
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
 //   kp_live --ctl --frames                  open the adapter and then take commands on stdin, one per line:
 //                                             watch <mhz> [hdz] | scan [analog|hdz|both] | stop | gain <auto|db|chip> | comb <0|1> |
+//                                             luma <standard|soft|smooth> |
 //                                             rate <1|2> | antennas <1|2|best> | quit   (end of stdin is quit too)
 //                                           This is what the launcher uses: the bring-up costs ~5 s, so it happens
 //                                           once at launch and a watch after that is a tune.
@@ -85,11 +88,13 @@ int main(int argc, char **argv) {
   int watch_rate = 1;  // 40 MS/s (--watch-rate 2: 20 MS/s)
   int slices = 0;      // --slices N: parts with headers (kp_slice.h)
   int systems = kAnalog;  // --hdz / --system: what a watch decodes and a scan looks for (kAnalog, kHdz, kBoth)
+  int luma = 0;        // --luma
   bool frames = false, usb3 = true, comb = false, ctl = false;
   double gain = Radio::kGainAuto;  // auto: the radio picks it (analog_gain.h); else fixed in dB; < 0 the chip's AGC
   Diversity diversity = Diversity::One;
   double rec_secs = 0;
   std::string rec_prefix;
+  const auto parse_luma = [](const std::string &v) { return v == "soft" || v == "1" ? 1 : v == "smooth" || v == "2" ? 2 : 0; };
   const auto parse_gain = [](const std::string &g) {
     return g == "auto" || g == "app" ? Radio::kGainAuto : g == "chip" ? -1.0 : std::atof(g.c_str());
   };
@@ -104,6 +109,7 @@ int main(int argc, char **argv) {
     else if (k == "--frames") frames = true;
     else if (k == "--slices" && i + 1 < argc) slices = std::max(1, std::atoi(argv[++i]));
     else if (k == "--comb") comb = true;
+    else if (k == "--luma" && i + 1 < argc) luma = parse_luma(argv[++i]);
     else if (k == "--ctl") ctl = true;
     // --gain auto (the default) or a fixed gain in dB (0..~49), AGC off either way
     else if (k == "--gain" && i + 1 < argc) gain = parse_gain(argv[++i]);
@@ -117,7 +123,7 @@ int main(int argc, char **argv) {
       systems = v == "hdz" || v == "hdzero" ? kHdz : v == "both" ? kBoth : kAnalog;
     }
     else if (k == "-v") set_log_debug(true);
-    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--hdz | --system analog|hdz|both] [--frames [--slices N]] [--comb] [--gain auto|DB|chip] [--antennas 1|2|best] [--record SECONDS PREFIX] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS | --ctl] [--hdz | --system analog|hdz|both] [--frames [--slices N]] [--comb] [--luma standard|soft|smooth] [--gain auto|DB|chip] [--antennas 1|2|best] [--record SECONDS PREFIX] [--watch-rate 1|2] [--no-usb3] [-v]\n"); return 2; }
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
@@ -169,6 +175,7 @@ int main(int argc, char **argv) {
   }
   radio.set_watch_rate(watch_rate);
   radio.set_comb(comb);
+  radio.set_luma(luma);
   radio.set_slices(slices);
   if (const char *e = std::getenv("KP_APP_GAIN"); e && *e == '0' && gain >= Radio::kGainAuto) gain = -1;  // debug
   radio.set_gain(gain);
@@ -209,6 +216,10 @@ int main(int argc, char **argv) {
           radio.set_comb(arg != "0");
           if (watching_hz > 0) radio.watch(watching_hz, watching_kind);  // a new decoder takes the comb
           KP_LOGI("ctl: comb %d", arg != "0" ? 1 : 0);
+        } else if (cmd == "luma" && !arg.empty()) {
+          radio.set_luma(parse_luma(arg));
+          if (watching_hz > 0 && watching_kind == Kind::Analog) radio.watch(watching_hz, watching_kind);  // a new decoder takes it
+          KP_LOGI("ctl: luma %s", arg.c_str());
         } else if (cmd == "rate" && !arg.empty()) {
           radio.set_watch_rate(std::atoi(arg.c_str()));
           if (watching_hz > 0) radio.watch(watching_hz, watching_kind);

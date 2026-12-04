@@ -60,6 +60,11 @@ struct DecoderOpts {
   bool colour = true;          // decode colour (falls back to grey when there is no usable burst)
   bool comb = false;           // NTSC: adaptive 3-line comb for chroma (fewer rainbows on fine detail and
                                // OSD text; ~+60 % decode CPU)
+  // Luma filter (Decoder): 0 standard (4th-order Butterworth 3 MHz + subcarrier notch Q 1.5: sharpest, but rings
+  // ~12 % beside hard edges such as OSD text), 1 soft (4th-order Bessel 2.8 MHz, no notch: same rise time, ~3 %
+  // overshoot; the subcarrier only 14 dB down, so faint dots on saturated colour), 2 smooth (Bessel 3 MHz +
+  // notch Q 0.7: ~3 %, no dots, a little softer)
+  int luma = 0;
   int slices = 0;              // > 1 (with fields): each field also goes out in this many parts as it is drawn
                                // (Frame::rows), so the top of the picture is not held until the bottom is in
 };

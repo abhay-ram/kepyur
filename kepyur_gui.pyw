@@ -138,6 +138,12 @@ class App:
                                    font=("Consolas", 10), state="disabled")
         self.gain_box.pack(side="left")
         tk.Label(gn, text="dB (fixed)", bg=BG, fg=DIM).pack(side="left", padx=(6, 0))
+        # luma filter (kp_live --luma): standard is the sharpest but rings beside OSD text; switches while watching
+        tk.Label(gn, text="Picture", bg=BG, fg=DIM).pack(side="left", padx=(24, 6))
+        self.luma = tk.StringVar(value="standard")
+        for v in ("standard", "soft", "smooth"):
+            ttk.Radiobutton(gn, text=v.capitalize(), value=v, variable=self.luma,
+                            command=lambda: self.send("luma " + self.luma.get())).pack(side="left", padx=(0, 4))
 
         # actions
         act = tk.Frame(f, bg=BG)
@@ -242,6 +248,7 @@ class App:
                 "auto" if self.gain_auto.get() else str(self.gain_db.get())]
         if self.comb.get():
             args.append("--comb")
+        args += ["--luma", self.luma.get()]
         if use_kp_view():
             args += ["--slices", "4"]  # parts with headers: kp_view --slices only (viewer_cmd)
         return args
@@ -305,6 +312,7 @@ class App:
             return
         self.send("comb " + ("1" if self.comb.get() else "0"))
         self.send("rate " + str(self.rate.get()))
+        self.send("luma " + self.luma.get())
         self.send("gain " + ("auto" if self.gain_auto.get() else str(self.gain_db.get())))
         hdz = self.system.get() == "hdz"
         self.send("scan both" if mode == "scan" else f"watch {self.mhz.get()}" + (" hdz" if hdz else ""))
